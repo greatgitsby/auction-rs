@@ -35,7 +35,9 @@ Run `bidrl --help` or `bidrl <subcommand> --help` for all flags.
 | `--cache-ttl <dur>` | `60s` | `BIDRL_CACHE_TTL` | Disk cache TTL (`~/.cache/bidrl/`) |
 | `--refresh` | `false` | — | Bypass cache reads and refresh snapshots |
 | `--no-cache` | `false` | — | Disable cache reads and writes |
-| `--tax-rate <pct>` | `0` | `BIDRL_TAX_RATE` | Sales tax % for landed cost calculations |
+| `--tax-rate <pct>` | API tax for `item`, 0 otherwise | `BIDRL_TAX_RATE` | Sales tax % for landed cost calculations (`0` overrides API tax) |
+| `--base-url <url>` | `https://www.bidrl.com` | `BIDRL_BASE_URL` | Override BidRL API base URL (for tests/mirrors) |
+| `--cache-dir <dir>` | `~/.cache/bidrl/` | `BIDRL_CACHE_DIR` | Override local disk cache directory |
 | `-q, --quiet` | `false` | — | Suppress progress bars and stderr summaries |
 
 ## Workspace

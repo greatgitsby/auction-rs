@@ -25,6 +25,9 @@ pub enum BidrlError {
         source: serde_json::Error,
     },
 
+    #[error("Invalid API response from {url}: {message}")]
+    InvalidResponse { url: String, message: String },
+
     #[error("Invalid regular expression '{pattern}': {source}")]
     InvalidRegex {
         pattern: String,

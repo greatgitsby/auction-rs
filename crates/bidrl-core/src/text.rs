@@ -73,31 +73,33 @@ pub fn clean_text(input: &str) -> String {
         return String::new();
     }
 
-    let decoded = decode_html_entities(trimmed);
-    let stripped = if decoded.contains('<') {
-        strip_html_tags(&decoded)
+    let stripped = if trimmed.contains('<') {
+        strip_html_tags(trimmed)
     } else {
-        decoded.into_owned()
+        trimmed.to_string()
     };
+    let decoded = decode_html_entities(&stripped);
 
-    collapse_whitespace(&stripped)
+    collapse_whitespace(&decoded)
 }
 
 fn strip_html_tags(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+            && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'>')
+        {
+            out.push(' ');
+            i += 1 + rel + 1;
+            continue;
         }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

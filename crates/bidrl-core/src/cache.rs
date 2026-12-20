@@ -3,14 +3,17 @@ use crate::model::{Affiliate, Auction, Category, Listing, ShowClosed};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CACHE_SCHEMA_VERSION: u32 = 3;
+const CACHE_SCHEMA_VERSION: u32 = 4;
+
+static TMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope<T> {
     schema_version: u32,
-    created_at_unix: u64,
+    created_at_ms: u64,
     payload: T,
 }
 
@@ -68,15 +71,18 @@ impl DiskCache {
     }
 
     pub fn get<T: DeserializeOwned>(&self, key: &str, ttl: Duration) -> Option<T> {
+        if validate_key(key).is_err() || ttl.is_zero() {
+            return None;
+        }
         let path = self.key_path(key);
         let bytes = std::fs::read(&path).ok()?;
         let env: CacheEnvelope<T> = postcard::from_bytes(&bytes).ok()?;
         if env.schema_version != CACHE_SCHEMA_VERSION {
             return None;
         }
-        let now = now_unix_secs();
-        let age = now.saturating_sub(env.created_at_unix);
-        if age <= ttl.as_secs() {
+        let now = now_unix_ms();
+        let age_ms = now.saturating_sub(env.created_at_ms);
+        if u128::from(age_ms) <= ttl.as_millis() {
             Some(env.payload)
         } else {
             None
@@ -84,21 +90,25 @@ impl DiskCache {
     }
 
     pub fn put<T: Serialize>(&self, key: &str, payload: &T) -> Result<()> {
+        validate_key(key).map_err(BidrlError::Cache)?;
         let env = CacheEnvelope {
             schema_version: CACHE_SCHEMA_VERSION,
-            created_at_unix: now_unix_secs(),
+            created_at_ms: now_unix_ms(),
             payload,
         };
         let bytes = postcard::to_allocvec(&env).map_err(|e| BidrlError::Cache(e.to_string()))?;
         let final_path = self.key_path(key);
-        let tmp_name = format!(
-            ".{key}.{}.{}.tmp",
-            std::process::id(),
-            now_unix_nanos() % 1_000_000_000
-        );
+        let sequence = TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{key}.{}.{}.tmp", std::process::id(), sequence);
         let tmp_path = self.dir.join(tmp_name);
-        std::fs::write(&tmp_path, bytes)?;
-        std::fs::rename(&tmp_path, &final_path)?;
+        if let Err(err) = std::fs::write(&tmp_path, &bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -209,17 +219,20 @@ impl DiskCache {
     }
 }
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn validate_key(key: &str) -> std::result::Result<(), String> {
+    if key.is_empty() {
+        return Err("cache key must not be empty".to_string());
+    }
+    if key.contains('/') || key.contains('\\') || key.contains("..") || key.contains('\0') {
+        return Err(format!("invalid cache key: {key}"));
+    }
+    Ok(())
 }
 
-fn now_unix_nanos() -> u128 {
+fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 

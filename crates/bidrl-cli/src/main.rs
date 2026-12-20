@@ -19,8 +19,8 @@ use output::{
     write_categories, write_item_detail, write_listings, write_locations,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
-use std::io::IsTerminal;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
@@ -37,10 +37,22 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    if let Command::Cache(ref args) = cli.command {
+        let disk_cache = match cli.cache_dir.clone() {
+            Some(dir) => DiskCache::open(dir)?,
+            None => DiskCache::open_default()?,
+        };
+        return run_cache(&disk_cache, &args.action, cli.output);
+    }
+
     let cache = if cli.no_cache {
         None
     } else {
-        Some(Arc::new(DiskCache::open_default()?))
+        let disk_cache = match cli.cache_dir.clone() {
+            Some(dir) => DiskCache::open(dir)?,
+            None => DiskCache::open_default()?,
+        };
+        Some(Arc::new(disk_cache))
     };
 
     let cache_policy = if cli.no_cache {
@@ -51,18 +63,17 @@ async fn main() -> Result<()> {
         CachePolicy::Ttl(cli.cache_ttl)
     };
 
-    if let Command::Cache(ref args) = cli.command {
-        let disk_cache = DiskCache::open_default()?;
-        return run_cache(&disk_cache, &args.action, cli.output);
-    }
-
-    let client_cfg = ClientConfig {
+    let mut client_cfg = ClientConfig {
         timeout: cli.timeout,
         pool_max_idle_per_host: cli.concurrency.max(16) * 2,
         ..ClientConfig::default()
     };
+    if let Some(base_url) = cli.base_url.clone() {
+        client_cfg.base_url = base_url;
+    }
     let client = Arc::new(BidrlClient::new(client_cfg)?);
-    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(cli.tax_rate));
+    let default_tax_rate = cli.tax_rate.unwrap_or(0.0);
+    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(default_tax_rate));
     let engine = FetchEngine::new(Arc::clone(&client), cache, Arc::clone(&pipeline));
 
     match cli.command {
@@ -132,8 +143,8 @@ fn run_cache(cache: &DiskCache, action: &CacheAction, format: OutputFormat) -> R
     Ok(())
 }
 
-async fn run_auctions(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_auctions<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &AuctionsArgs,
     policy: CachePolicy,
     format: OutputFormat,
@@ -157,7 +168,7 @@ async fn run_auctions(
 
     let mut matched = filter.apply(auctions, now_ts, args.sort.into());
     let total_matched = matched.len();
-    let total_items: u32 = matched.iter().map(|a| a.item_count).sum();
+    let total_items: u64 = matched.iter().map(|a| u64::from(a.item_count)).sum();
     if let Some(n) = args.limit {
         matched.truncate(n);
     }
@@ -179,8 +190,8 @@ async fn run_auctions(
     Ok(())
 }
 
-async fn run_listings(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_listings<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &ListingsArgs,
     policy: CachePolicy,
     concurrency: usize,
@@ -188,7 +199,7 @@ async fn run_listings(
     quiet: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let now_ts = Utc::now().timestamp();
+    let resolve_now_ts = Utc::now().timestamp();
     let show_closed = if args.past {
         ShowClosed::Closed
     } else {
@@ -206,7 +217,7 @@ async fn run_listings(
         args.filter.ending_within,
         args.max_auctions,
         policy,
-        now_ts,
+        resolve_now_ts,
     )
     .await?;
 
@@ -229,6 +240,7 @@ async fn run_listings(
     )
     .await;
 
+    let now_ts = Utc::now().timestamp();
     let filter = args.filter.to_filter(!args.past).compile()?;
     let filtered = filter.apply(report.listings, now_ts, args.sort.into(), args.limit);
 
@@ -245,8 +257,8 @@ async fn run_listings(
     Ok(())
 }
 
-async fn run_search(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_search<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     pipeline: &EnrichmentPipeline,
     args: &SearchArgs,
     policy: CachePolicy,
@@ -255,33 +267,47 @@ async fn run_search(
     quiet: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let now_ts = Utc::now().timestamp();
+    let resolve_now_ts = Utc::now().timestamp();
 
     let needs_local = args.local
         || args.past
         || args.filter.regex
         || !args.filter.exclude.is_empty()
+        || args.filter.category.is_some()
         || args.filter.affiliate.is_some()
         || args.filter.state.is_some()
         || args.filter.city.is_some()
+        || args.filter.min_bid.is_some()
+        || args.filter.max_bid.is_some()
+        || args.filter.max_all_in.is_some()
+        || args.filter.min_retail.is_some()
         || args.filter.min_discount.is_some()
         || args.filter.min_spread.is_some()
-        || args.filter.min_retail.is_some()
+        || args.filter.min_bids.is_some()
+        || args.filter.max_bids.is_some()
+        || args.filter.no_bids
         || args.filter.has_retail
-        || args.filter.ending_within.is_some();
+        || args.filter.no_reserve
+        || args.filter.exclude_damaged
+        || args.filter.condition.is_some()
+        || args.filter.ending_within.is_some()
+        || args.max_auctions.is_some()
+        || args.limit > 200
+        || !matches!(args.sort, cli::ListingSortArg::Ending);
 
     let mut filter_args = args.filter.clone();
-    filter_args.query = Some(args.query.clone());
+    filter_args.query = Some(args.search_query.clone());
     let compiled = filter_args.to_filter(!args.past).compile()?;
 
     if !needs_local {
         let per_page = args.limit.clamp(50, 200) as u32;
         let mut resp = engine
             .source()
-            .search_items_remote(&args.query, 1, per_page)
+            .search_items_remote(&args.search_query, 1, per_page)
             .await?;
         pipeline.enrich_all(&mut resp.items);
 
+        let now_ts = Utc::now().timestamp();
         let matched = compiled.apply(resp.items, now_ts, args.sort.into(), Some(args.limit));
         write_listings(&matched, format, now_ts, args.urls)?;
 
@@ -307,7 +333,7 @@ async fn run_search(
         args.filter.ending_within,
         args.max_auctions,
         policy,
-        now_ts,
+        resolve_now_ts,
     )
     .await?;
 
@@ -329,6 +355,7 @@ async fn run_search(
     )
     .await;
 
+    let now_ts = Utc::now().timestamp();
     let matched = compiled.apply(report.listings, now_ts, args.sort.into(), Some(args.limit));
     write_listings(&matched, format, now_ts, args.urls)?;
     print_fetch_footer(
@@ -343,8 +370,8 @@ async fn run_search(
     Ok(())
 }
 
-async fn run_deals(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_deals<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &DealsArgs,
     policy: CachePolicy,
     concurrency: usize,
@@ -352,7 +379,7 @@ async fn run_deals(
     quiet: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let now_ts = Utc::now().timestamp();
+    let resolve_now_ts = Utc::now().timestamp();
 
     let targets = resolve_targets(
         engine,
@@ -365,7 +392,7 @@ async fn run_deals(
         args.filter.ending_within,
         args.max_auctions,
         policy,
-        now_ts,
+        resolve_now_ts,
     )
     .await?;
 
@@ -386,6 +413,7 @@ async fn run_deals(
     )
     .await;
 
+    let now_ts = Utc::now().timestamp();
     let mut filter = args.filter.to_filter(true);
     if !args.include_no_retail {
         filter.has_retail = true;
@@ -409,17 +437,16 @@ async fn run_deals(
     Ok(())
 }
 
-async fn run_item(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_item<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &ItemArgs,
-    tax_rate: f64,
+    tax_rate: Option<f64>,
     format: OutputFormat,
 ) -> Result<()> {
     let (item_id, url_auction_id) = parse_item_ref(&args.item)?;
     let auction_id = args.auction.or(url_auction_id).unwrap_or(0);
-    let override_tax = (tax_rate > 0.0).then_some(tax_rate);
     let detail = engine
-        .fetch_item_detail(item_id, auction_id, override_tax)
+        .fetch_item_detail(item_id, auction_id, tax_rate)
         .await?;
     write_item_detail(&detail, format, args.history)?;
     Ok(())
@@ -442,8 +469,131 @@ struct WatchEvent {
     url: String,
 }
 
-async fn run_watch(
-    engine: &FetchEngine<BidrlClient>,
+struct WatchWriter {
+    format: OutputFormat,
+    json_started: bool,
+    csv_started: bool,
+}
+
+impl WatchWriter {
+    fn new(format: OutputFormat) -> Self {
+        Self {
+            format,
+            json_started: false,
+            csv_started: false,
+        }
+    }
+
+    fn write_events(&mut self, events: &[WatchEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        match self.format {
+            OutputFormat::Jsonl => {
+                for ev in events {
+                    serde_json::to_writer(&mut out, ev)?;
+                    writeln!(out)?;
+                }
+            }
+            OutputFormat::Json => {
+                for ev in events {
+                    if !self.json_started {
+                        writeln!(out, "[")?;
+                        self.json_started = true;
+                    } else {
+                        writeln!(out, ",")?;
+                    }
+                    serde_json::to_writer_pretty(&mut out, ev)?;
+                }
+            }
+            OutputFormat::Csv => {
+                let mut wtr = csv::Writer::from_writer(&mut out);
+                if !self.csv_started {
+                    wtr.write_record([
+                        "timestamp",
+                        "kind",
+                        "auction_id",
+                        "item_id",
+                        "lot_number",
+                        "old_bid",
+                        "new_bid",
+                        "all_in_cost",
+                        "retail_price",
+                        "bid_count",
+                        "ends_in",
+                        "title",
+                        "url",
+                    ])?;
+                    self.csv_started = true;
+                }
+                for ev in events {
+                    wtr.write_record([
+                        ev.timestamp.clone(),
+                        ev.kind.to_string(),
+                        ev.auction_id.to_string(),
+                        ev.item_id.to_string(),
+                        ev.lot_number.clone(),
+                        ev.old_bid.map(|v| format!("{v:.2}")).unwrap_or_default(),
+                        format!("{:.2}", ev.new_bid),
+                        format!("{:.2}", ev.all_in_cost),
+                        ev.retail_price
+                            .map(|v| format!("{v:.2}"))
+                            .unwrap_or_default(),
+                        ev.bid_count.to_string(),
+                        ev.ends_in.clone(),
+                        ev.title.clone(),
+                        ev.url.clone(),
+                    ])?;
+                }
+                wtr.flush()?;
+            }
+            OutputFormat::Table => {
+                for ev in events {
+                    let delta = match ev.old_bid {
+                        Some(old) => format!("${old:.2} -> ${:.2}", ev.new_bid),
+                        None => format!("NEW ${:.2}", ev.new_bid),
+                    };
+                    writeln!(
+                        out,
+                        "[{}] [{}] auc:{} lot:{} {} (all-in ${:.2}, {} bids, ends {}) | {}",
+                        ev.timestamp,
+                        ev.kind,
+                        ev.auction_id,
+                        ev.lot_number,
+                        delta,
+                        ev.all_in_cost,
+                        ev.bid_count,
+                        ev.ends_in,
+                        truncate(&ev.title, 60)
+                    )?;
+                }
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.format != OutputFormat::Json {
+            return Ok(());
+        }
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if self.json_started {
+            writeln!(out)?;
+            writeln!(out, "]")?;
+        } else {
+            writeln!(out, "[]")?;
+        }
+        out.flush()?;
+        Ok(())
+    }
+}
+
+async fn run_watch<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &WatchArgs,
     concurrency: usize,
     format: OutputFormat,
@@ -451,12 +601,14 @@ async fn run_watch(
 ) -> Result<()> {
     let compiled = args.filter.to_filter(true).compile()?;
     let mut prev_state: HashMap<u64, (f64, u32)> = HashMap::new();
+    let mut writer = WatchWriter::new(format);
     let mut iter_count = 0usize;
+    let mut seeded = false;
 
     loop {
         iter_count += 1;
         let now_ts = Utc::now().timestamp();
-        let targets = resolve_targets(
+        let targets = match resolve_targets(
             engine,
             &args.auctions,
             true,
@@ -469,7 +621,28 @@ async fn run_watch(
             CachePolicy::Refresh,
             now_ts,
         )
-        .await?;
+        .await
+        {
+            Ok(targets) => targets,
+            Err(err) => {
+                if !quiet {
+                    eprintln!("Warning: watch poll failed: {err}");
+                }
+                if args.iterations > 0 && iter_count >= args.iterations {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(args.interval) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        if !quiet {
+                            eprintln!("Watch stopped.");
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+        };
 
         let report = engine
             .fetch_listings(
@@ -483,9 +656,34 @@ async fn run_watch(
             )
             .await;
 
+        if report.stats.auctions_requested > 0 && report.stats.auctions_succeeded == 0 {
+            if !quiet {
+                for err in &report.errors {
+                    eprintln!(
+                        "Warning: watch fetch failed for auction {}: {}",
+                        err.auction_id, err.message
+                    );
+                }
+            }
+            if args.iterations > 0 && iter_count >= args.iterations {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(args.interval) => {}
+                _ = tokio::signal::ctrl_c() => {
+                    if !quiet {
+                        eprintln!("Watch stopped.");
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let now_ts = Utc::now().timestamp();
         let matched = compiled.apply(report.listings, now_ts, ListingSort::EndingSoon, None);
 
-        if iter_count == 1 {
+        if !seeded {
             if !quiet {
                 eprintln!(
                     "[{}] Watching {} matching listing(s) across {} auction(s) every {} (Ctrl-C to stop)...",
@@ -495,68 +693,35 @@ async fn run_watch(
                     humantime::format_duration(args.interval)
                 );
             }
+            prev_state.clear();
             for it in &matched {
-                prev_state.insert(it.id, (it.current_bid, it.bid_count));
+                prev_state.insert(it.id, (it.effective_bid(), it.bid_count));
             }
             if format == OutputFormat::Table && !matched.is_empty() {
                 write_listings(&matched[..matched.len().min(20)], format, now_ts, false)?;
             }
+            seeded = true;
         } else {
             let mut events = Vec::new();
             for it in &matched {
+                let new_bid = it.effective_bid();
                 match prev_state.get(&it.id) {
                     None => {
                         events.push(make_watch_event("new_listing", None, it, now_ts));
                     }
                     Some(&(old_bid, old_bids)) => {
-                        if (it.current_bid - old_bid).abs() > 0.001 || it.bid_count != old_bids {
+                        if (new_bid - old_bid).abs() > 0.001 || it.bid_count != old_bids {
                             events.push(make_watch_event("bid_change", Some(old_bid), it, now_ts));
                         }
                     }
                 }
-                prev_state.insert(it.id, (it.current_bid, it.bid_count));
             }
-
-            for ev in &events {
-                match format {
-                    OutputFormat::Json | OutputFormat::Jsonl => {
-                        println!("{}", serde_json::to_string(ev)?);
-                    }
-                    OutputFormat::Csv => {
-                        println!(
-                            "{},{},{},{},{},{},{:.2},{:.2},{},{}",
-                            ev.timestamp,
-                            ev.kind,
-                            ev.auction_id,
-                            ev.item_id,
-                            ev.lot_number,
-                            ev.old_bid.map(|v| format!("{v:.2}")).unwrap_or_default(),
-                            ev.new_bid,
-                            ev.all_in_cost,
-                            ev.bid_count,
-                            ev.title.replace(',', " ")
-                        );
-                    }
-                    OutputFormat::Table => {
-                        let delta = match ev.old_bid {
-                            Some(old) => format!("${old:.2} -> ${:.2}", ev.new_bid),
-                            None => format!("NEW ${:.2}", ev.new_bid),
-                        };
-                        println!(
-                            "[{}] [{}] auc:{} lot:{} {} (all-in ${:.2}, {} bids, ends {}) | {}",
-                            ev.timestamp,
-                            ev.kind,
-                            ev.auction_id,
-                            ev.lot_number,
-                            delta,
-                            ev.all_in_cost,
-                            ev.bid_count,
-                            ev.ends_in,
-                            truncate(&ev.title, 60)
-                        );
-                    }
-                }
+            let matched_ids: HashSet<u64> = matched.iter().map(|it| it.id).collect();
+            prev_state.retain(|id, _| matched_ids.contains(id));
+            for it in &matched {
+                prev_state.insert(it.id, (it.effective_bid(), it.bid_count));
             }
+            writer.write_events(&events)?;
         }
 
         if args.iterations > 0 && iter_count >= args.iterations {
@@ -574,6 +739,7 @@ async fn run_watch(
         }
     }
 
+    writer.finish()?;
     Ok(())
 }
 
@@ -600,8 +766,8 @@ fn make_watch_event(
     }
 }
 
-async fn run_locations(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_locations<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     args: &LocationsArgs,
     policy: CachePolicy,
     format: OutputFormat,
@@ -661,7 +827,7 @@ async fn run_locations(
 
     write_locations(&list, format)?;
     if !quiet && format == OutputFormat::Table {
-        let total_items: u32 = list.iter().map(|l| l.open_items).sum();
+        let total_items: u64 = list.iter().map(|l| u64::from(l.open_items)).sum();
         eprintln!(
             "{} active warehouse location(s), {} total open items",
             list.len(),
@@ -672,8 +838,8 @@ async fn run_locations(
     Ok(())
 }
 
-async fn run_categories(
-    engine: &FetchEngine<BidrlClient>,
+async fn run_categories<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     policy: CachePolicy,
     format: OutputFormat,
 ) -> Result<()> {
@@ -684,8 +850,8 @@ async fn run_categories(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn resolve_targets(
-    engine: &FetchEngine<BidrlClient>,
+async fn resolve_targets<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     explicit_auctions: &[String],
     all: bool,
     past: bool,
@@ -743,7 +909,12 @@ async fn resolve_targets(
         include_empty: false,
     };
 
-    let mut matched = filter.apply(auctions, now_ts, AuctionSort::EndingSoon);
+    let sort = if past {
+        AuctionSort::EndedRecently
+    } else {
+        AuctionSort::EndingSoon
+    };
+    let mut matched = filter.apply(auctions, now_ts, sort);
     if let Some(max) = max_auctions {
         matched.truncate(max);
     }
@@ -751,8 +922,8 @@ async fn resolve_targets(
     Ok(matched.iter().map(AuctionTarget::from).collect())
 }
 
-async fn fetch_with_progress(
-    engine: &FetchEngine<BidrlClient>,
+async fn fetch_with_progress<S: AuctionSource>(
+    engine: &FetchEngine<S>,
     targets: Vec<AuctionTarget>,
     options: FetchOptions,
     format: OutputFormat,

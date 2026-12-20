@@ -59,11 +59,26 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        default_value_t = 0.0,
         env = "BIDRL_TAX_RATE",
-        help = "Estimated sales tax % applied to landed all-in cost calculations (e.g. 8.25)"
+        help = "Override BidRL's API sales tax % for landed all-in calculations (e.g. 8.25; use 0 for tax-exempt buyers; omit to use the API's real tax rate for item details and 0% for listing scans)"
     )]
-    pub tax_rate: f64,
+    pub tax_rate: Option<f64>,
+
+    #[arg(
+        long,
+        global = true,
+        env = "BIDRL_BASE_URL",
+        help = "Override BidRL API base URL (e.g. http://127.0.0.1:8080 for testing)"
+    )]
+    pub base_url: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        env = "BIDRL_CACHE_DIR",
+        help = "Override local disk cache directory"
+    )]
+    pub cache_dir: Option<std::path::PathBuf>,
 
     #[arg(
         long,
@@ -161,6 +176,7 @@ pub enum StatusArg {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum AuctionSortArg {
     Ending,
+    Ended,
     Items,
     Title,
     Id,
@@ -170,6 +186,7 @@ impl From<AuctionSortArg> for AuctionSort {
     fn from(v: AuctionSortArg) -> Self {
         match v {
             AuctionSortArg::Ending => AuctionSort::EndingSoon,
+            AuctionSortArg::Ended => AuctionSort::EndedRecently,
             AuctionSortArg::Items => AuctionSort::ItemsDesc,
             AuctionSortArg::Title => AuctionSort::TitleAsc,
             AuctionSortArg::Id => AuctionSort::IdDesc,
@@ -470,8 +487,11 @@ pub struct ListingsArgs {
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    #[arg(help = "Search query (keywords, or regex when used with --local --regex)")]
-    pub query: String,
+    #[arg(
+        value_name = "QUERY",
+        help = "Search query (keywords, or regex when used with --local --regex)"
+    )]
+    pub search_query: String,
 
     #[arg(
         long,

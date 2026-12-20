@@ -8,6 +8,7 @@ use std::time::Duration;
 pub enum AuctionSort {
     #[default]
     EndingSoon,
+    EndedRecently,
     ItemsDesc,
     TitleAsc,
     IdDesc,
@@ -96,16 +97,20 @@ pub fn sort_auctions(auctions: &mut [Auction], sort: AuctionSort) {
             let eb = b.effective_end_ts().unwrap_or(i64::MAX);
             ea.cmp(&eb).then_with(|| b.item_count.cmp(&a.item_count))
         }),
+        AuctionSort::EndedRecently => {
+            auctions.sort_by(|a, b| match (a.effective_end_ts(), b.effective_end_ts()) {
+                (Some(ea), Some(eb)) => eb.cmp(&ea).then_with(|| b.id.cmp(&a.id)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => b.id.cmp(&a.id),
+            })
+        }
         AuctionSort::ItemsDesc => auctions.sort_by(|a, b| {
             b.item_count
                 .cmp(&a.item_count)
                 .then_with(|| a.id.cmp(&b.id))
         }),
-        AuctionSort::TitleAsc => auctions.sort_by(|a, b| {
-            a.title
-                .to_ascii_lowercase()
-                .cmp(&b.title.to_ascii_lowercase())
-        }),
+        AuctionSort::TitleAsc => auctions.sort_by(|a, b| cmp_ascii_ci(&a.title, &b.title)),
         AuctionSort::IdDesc => auctions.sort_by_key(|a| std::cmp::Reverse(a.id)),
     }
 }
@@ -415,13 +420,9 @@ pub fn sort_listings(listings: &mut [Listing], sort: ListingSort) {
         ListingSort::LotAsc => listings.sort_by(|a, b| {
             a.auction_id
                 .cmp(&b.auction_id)
-                .then_with(|| a.lot_number.cmp(&b.lot_number))
+                .then_with(|| cmp_natural(&a.lot_number, &b.lot_number))
         }),
-        ListingSort::TitleAsc => listings.sort_by(|a, b| {
-            a.title
-                .to_ascii_lowercase()
-                .cmp(&b.title.to_ascii_lowercase())
-        }),
+        ListingSort::TitleAsc => listings.sort_by(|a, b| cmp_ascii_ci(&a.title, &b.title)),
     }
 }
 
@@ -437,7 +438,75 @@ fn compile_ci_regex(pattern: &str) -> Result<Regex> {
 
 #[inline]
 fn cmp_f64(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+    a.total_cmp(&b)
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    let mut ai = a.bytes();
+    let mut bi = b.bytes();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+fn cmp_natural(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < ab.len() && bi < bb.len() {
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_num = &ab[a_start..ai];
+            let b_num = &bb[b_start..bi];
+            let a_trim = trim_leading_zeros(a_num);
+            let b_trim = trim_leading_zeros(b_num);
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            let ord = a_num.len().cmp(&b_num.len());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[ai].cmp(&bb[bi]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai += 1;
+            bi += 1;
+        }
+    }
+    (ab.len() - ai).cmp(&(bb.len() - bi))
+}
+
+fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i + 1 < bytes.len() && bytes[i] == b'0' {
+        i += 1;
+    }
+    &bytes[i..]
 }
 
 #[inline]

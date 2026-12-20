@@ -264,8 +264,12 @@ pub fn write_item_detail(
     let mut out = BufWriter::new(stdout.lock());
 
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Json => {
             serde_json::to_writer_pretty(&mut out, detail)?;
+            writeln!(out)?;
+        }
+        OutputFormat::Jsonl => {
+            serde_json::to_writer(&mut out, detail)?;
             writeln!(out)?;
         }
         OutputFormat::Csv => {
@@ -332,6 +336,27 @@ pub fn write_item_detail(
             table.add_row(vec!["Auction", &detail.auction_title]);
             table.add_row(vec!["Category", &detail.category_name]);
             table.add_row(vec!["Condition", detail.condition.as_str()]);
+            if detail.quantity > 1 {
+                table.add_row(vec!["Quantity", &detail.quantity.to_string()]);
+            }
+            if let Some(buy_now) = detail.buy_now {
+                table.add_row(vec!["Buy Now", &format!("${buy_now:.2}")]);
+            }
+            if detail.has_reserve {
+                table.add_row(vec![
+                    "Reserve",
+                    if detail.reserve_met { "Met" } else { "Not Met" },
+                ]);
+            }
+            if !detail.bidding_status.is_empty() {
+                table.add_row(vec!["Status", &detail.bidding_status]);
+            }
+            if !detail.shipping_from_zip.is_empty() {
+                table.add_row(vec!["Ships From", &detail.shipping_from_zip]);
+            }
+            if !detail.disclaimers.is_empty() {
+                table.add_row(vec!["Disclaimers", &truncate(&detail.disclaimers, 140)]);
+            }
             table.add_row(vec![
                 "Pricing",
                 &format!(
@@ -518,8 +543,12 @@ pub fn write_cache_stats(stats: &CacheStats, format: OutputFormat) -> Result<()>
     let mut out = BufWriter::new(stdout.lock());
 
     match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
+        OutputFormat::Json => {
             serde_json::to_writer_pretty(&mut out, stats)?;
+            writeln!(out)?;
+        }
+        OutputFormat::Jsonl => {
+            serde_json::to_writer(&mut out, stats)?;
             writeln!(out)?;
         }
         OutputFormat::Csv => {

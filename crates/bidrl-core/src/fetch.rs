@@ -138,46 +138,69 @@ impl<S: AuctionSource> FetchEngine<S> {
         past_sales: bool,
         policy: CachePolicy,
     ) -> Result<(Vec<Auction>, bool)> {
-        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy)
-            && let Some(hit) = cache.get_auctions(past_sales, ttl)
-        {
-            debug!(past_sales, count = hit.len(), "auctions cache hit");
-            return Ok((hit, true));
+        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy) {
+            let cache = Arc::clone(cache);
+            if let Some(hit) = run_blocking(move || cache.get_auctions(past_sales, ttl))
+                .await
+                .ok()
+                .flatten()
+            {
+                debug!(past_sales, count = hit.len(), "auctions cache hit");
+                return Ok((hit, true));
+            }
         }
 
         let auctions = self.source.list_auctions(past_sales).await?;
 
-        if let (Some(cache), CachePolicy::Ttl(_) | CachePolicy::Refresh) = (&self.cache, policy)
-            && let Err(e) = cache.put_auctions(past_sales, &auctions)
-        {
-            warn!(error = %e, "failed to write auctions cache");
+        if let (Some(cache), CachePolicy::Ttl(_) | CachePolicy::Refresh) = (&self.cache, policy) {
+            let cache = Arc::clone(cache);
+            let auctions_for_cache = auctions.clone();
+            match run_blocking(move || cache.put_auctions(past_sales, &auctions_for_cache)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(error = %e, "failed to write auctions cache"),
+                Err(e) => warn!(error = %e, "failed to write auctions cache"),
+            }
         }
 
         Ok((auctions, false))
     }
 
     pub async fn fetch_categories(&self, policy: CachePolicy) -> Result<Vec<Category>> {
-        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy)
-            && let Some(hit) = cache.get_categories(ttl)
-        {
-            return Ok(hit);
+        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy) {
+            let cache = Arc::clone(cache);
+            if let Some(hit) = run_blocking(move || cache.get_categories(ttl))
+                .await
+                .ok()
+                .flatten()
+            {
+                return Ok(hit);
+            }
         }
         let cats = self.source.list_categories().await?;
         if let (Some(cache), CachePolicy::Ttl(_) | CachePolicy::Refresh) = (&self.cache, policy) {
-            let _ = cache.put_categories(&cats);
+            let cache = Arc::clone(cache);
+            let cats_for_cache = cats.clone();
+            let _ = run_blocking(move || cache.put_categories(&cats_for_cache)).await;
         }
         Ok(cats)
     }
 
     pub async fn fetch_affiliates(&self, policy: CachePolicy) -> Result<Vec<Affiliate>> {
-        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy)
-            && let Some(hit) = cache.get_affiliates(ttl)
-        {
-            return Ok(hit);
+        if let (Some(cache), CachePolicy::Ttl(ttl)) = (&self.cache, policy) {
+            let cache = Arc::clone(cache);
+            if let Some(hit) = run_blocking(move || cache.get_affiliates(ttl))
+                .await
+                .ok()
+                .flatten()
+            {
+                return Ok(hit);
+            }
         }
         let affs = self.source.list_affiliates().await?;
         if let (Some(cache), CachePolicy::Ttl(_) | CachePolicy::Refresh) = (&self.cache, policy) {
-            let _ = cache.put_affiliates(&affs);
+            let cache = Arc::clone(cache);
+            let affs_for_cache = affs.clone();
+            let _ = run_blocking(move || cache.put_affiliates(&affs_for_cache)).await;
         }
         Ok(affs)
     }
@@ -219,28 +242,50 @@ impl<S: AuctionSource> FetchEngine<S> {
                 let cache = cache.clone();
                 let pipe = Arc::clone(&pipeline);
                 async move {
-                    if let (Some(c), CachePolicy::Ttl(ttl)) = (&cache, cache_policy)
-                        && let Some(mut cached) = c.get_auction_items(target.id, show_closed, ttl)
-                    {
-                        pipe.enrich_dynamic_all(&mut cached);
-                        return (target.id, true, Ok(cached));
+                    let target_id = target.id;
+                    if let (Some(c), CachePolicy::Ttl(ttl)) = (&cache, cache_policy) {
+                        let c = Arc::clone(c);
+                        if let Some(mut cached) = run_blocking(move || {
+                            c.get_auction_items(target_id, show_closed, ttl)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        {
+                            stamp_target(&mut cached, &target);
+                            pipe.enrich_dynamic_all(&mut cached);
+                            return (target_id, true, Ok(cached));
+                        }
                     }
 
                     let _permit = sem.acquire_owned().await.expect("semaphore open");
-                    match src.list_auction_items(target.id, show_closed).await {
+                    match src.list_auction_items(target_id, show_closed).await {
                         Ok(mut items) => {
                             stamp_target(&mut items, &target);
                             pipe.enrich_static_all(&mut items);
                             if let (Some(c), CachePolicy::Ttl(_) | CachePolicy::Refresh) =
                                 (&cache, cache_policy)
-                                && let Err(e) = c.put_auction_items(target.id, show_closed, &items)
                             {
-                                warn!(auction_id = target.id, error = %e, "cache write failed");
+                                let c = Arc::clone(c);
+                                let items_for_cache = items.clone();
+                                match run_blocking(move || {
+                                    c.put_auction_items(target_id, show_closed, &items_for_cache)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        warn!(auction_id = target_id, error = %e, "cache write failed");
+                                    }
+                                    Err(e) => {
+                                        warn!(auction_id = target_id, error = %e, "cache write failed");
+                                    }
+                                }
                             }
                             pipe.enrich_dynamic_all(&mut items);
-                            (target.id, false, Ok(items))
+                            (target_id, false, Ok(items))
                         }
-                        Err(err) => (target.id, false, Err(err)),
+                        Err(err) => (target_id, false, Err(err)),
                     }
                 }
             })
@@ -308,6 +353,14 @@ impl<S: AuctionSource> FetchEngine<S> {
             errors,
         }
     }
+}
+
+async fn run_blocking<T, F>(f: F) -> std::result::Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await
 }
 
 fn stamp_target(items: &mut [Listing], target: &AuctionTarget) {

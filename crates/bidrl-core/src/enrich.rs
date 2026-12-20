@@ -70,7 +70,14 @@ impl EnrichmentPipeline {
             .or_else(|| extract_retail_price(&detail.description));
         detail.condition = infer_condition(&detail.title, &detail.description);
 
-        let tax_pct = override_tax_pct.unwrap_or(detail.tax_rate_pct);
+        let tax_pct = match override_tax_pct {
+            Some(rate) => {
+                let clamped = rate.max(0.0);
+                detail.tax_rate_pct = clamped;
+                clamped
+            }
+            None => detail.tax_rate_pct,
+        };
         let eff_bid = if detail.current_bid > 0.0 {
             detail.current_bid
         } else {
@@ -99,6 +106,9 @@ impl EnrichmentPipeline {
             detail.est_gross_spread = Some(round2(retail - detail.all_in_cost));
             detail.retail_discount_pct =
                 Some(round2(((retail - detail.all_in_cost) / retail) * 100.0));
+        } else {
+            detail.est_gross_spread = None;
+            detail.retail_discount_pct = None;
         }
     }
 }
@@ -242,27 +252,36 @@ pub fn infer_condition(title: &str, description: &str) -> Condition {
         s
     };
 
-    if contains_any(
-        &combined,
-        &[
-            "damaged",
-            "broken",
-            "cracked",
-            "shattered",
-            "for parts",
-            "parts only",
-            "does not work",
-            "doesn't work",
-            "not working",
-            "as-is broken",
-            "salvage",
-        ],
-    ) {
+    const NEGATED_DAMAGE_PHRASES: [&str; 3] = ["no damage", "not damaged", "undamaged"];
+    const BOX_DAMAGE_PHRASES: [&str; 4] = [
+        "box damaged",
+        "damaged box",
+        "box damage",
+        "damaged packaging",
+    ];
+    const ITEM_DAMAGE_TERMS: [&str; 10] = [
+        "broken",
+        "cracked",
+        "shattered",
+        "for parts",
+        "parts only",
+        "does not work",
+        "doesn't work",
+        "not working",
+        "as-is broken",
+        "salvage",
+    ];
+
+    let damage_text = strip_phrases(&combined, &NEGATED_DAMAGE_PHRASES);
+    let without_box_damage = strip_phrases(&damage_text, &BOX_DAMAGE_PHRASES);
+    if contains_any(&without_box_damage, &ITEM_DAMAGE_TERMS)
+        || has_standalone_word(&without_box_damage, "damaged")
+    {
         return Condition::Damaged;
     }
 
     if contains_any(
-        &combined,
+        &without_box_damage,
         &[
             "missing parts",
             "missing pieces",
@@ -275,7 +294,7 @@ pub fn infer_condition(title: &str, description: &str) -> Condition {
     }
 
     if contains_any(
-        &combined,
+        &without_box_damage,
         &[
             "factory sealed",
             "sealed in box",
@@ -286,16 +305,34 @@ pub fn infer_condition(title: &str, description: &str) -> Condition {
         return Condition::Sealed;
     }
 
-    if contains_any(&combined, &["open box", "opened box", "box damaged"]) {
+    if contains_any(&without_box_damage, &["open box", "opened box"])
+        || contains_any(&damage_text, &BOX_DAMAGE_PHRASES)
+    {
         return Condition::OpenBox;
     }
 
-    if contains_any(&combined, &["powers on", "tested working", "turns on"]) {
+    if contains_any(
+        &without_box_damage,
+        &["powers on", "tested working", "turns on"],
+    ) {
         return Condition::PowersOn;
     }
 
+    const NEW_EXCLUSIONS: [&str; 9] = [
+        "new york",
+        "new balance",
+        "new england",
+        "new mexico",
+        "new jersey",
+        "new orleans",
+        "new zealand",
+        "new testament",
+        "new year",
+    ];
+    let new_text = strip_phrases(&without_box_damage, &NEW_EXCLUSIONS);
+
     if contains_any(
-        &combined,
+        &without_box_damage,
         &[
             "brand new",
             "new in box",
@@ -305,20 +342,45 @@ pub fn infer_condition(title: &str, description: &str) -> Condition {
             " bnib",
             " nwt",
         ],
-    ) || has_standalone_word(&combined, "new")
+    ) || has_standalone_word(&new_text, "new")
     {
         return Condition::New;
     }
 
+    const USED_EXCLUSIONS: [&str; 11] = [
+        "never used",
+        "not used",
+        "unused",
+        "can be used",
+        "be used",
+        "used for",
+        "used to",
+        "used in",
+        "used as",
+        "used with",
+        "widely used",
+    ];
+    let used_text = strip_phrases(&without_box_damage, &USED_EXCLUSIONS);
+
     if contains_any(
-        &combined,
+        &without_box_damage,
         &["pre-owned", "preowned", "gently used", "(used)"],
-    ) || has_standalone_word(&combined, "used")
+    ) || has_standalone_word(&used_text, "used")
     {
         return Condition::Used;
     }
 
     Condition::Unknown
+}
+
+fn strip_phrases(input: &str, phrases: &[&str]) -> String {
+    let mut out = input.to_string();
+    for phrase in phrases {
+        if out.contains(phrase) {
+            out = out.replace(phrase, " ");
+        }
+    }
+    out
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {

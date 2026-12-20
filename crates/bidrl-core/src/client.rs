@@ -11,9 +11,12 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use std::fmt;
 use std::future::Future;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
+
+static RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_BASE_URL: &str = "https://www.bidrl.com";
 
@@ -101,14 +104,16 @@ pub trait AuctionSource: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct BidrlClient {
-    http: OnceLock<reqwest::Client>,
+    http: Arc<OnceLock<reqwest::Client>>,
+    http_init: Arc<Mutex<()>>,
     config: ClientConfig,
 }
 
 impl BidrlClient {
     pub fn new(config: ClientConfig) -> Result<Self> {
         Ok(Self {
-            http: OnceLock::new(),
+            http: Arc::new(OnceLock::new()),
+            http_init: Arc::new(Mutex::new(())),
             config,
         })
     }
@@ -122,6 +127,13 @@ impl BidrlClient {
     }
 
     fn http(&self) -> Result<&reqwest::Client> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        let _guard = self
+            .http_init
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(client) = self.http.get() {
             return Ok(client);
         }
@@ -140,7 +152,8 @@ impl BidrlClient {
                 url: self.config.base_url.clone(),
                 source,
             })?;
-        Ok(self.http.get_or_init(|| built))
+        let client = self.http.get_or_init(|| built);
+        Ok(client)
     }
 
     fn url(&self, path: &str) -> String {
@@ -188,7 +201,7 @@ impl BidrlClient {
                             Ok(b) => return Ok(b),
                             Err(source) => {
                                 if attempt <= self.config.max_retries {
-                                    self.backoff(attempt, url, &source.to_string()).await;
+                                    self.backoff(attempt, url, &source.to_string(), None).await;
                                     continue;
                                 }
                                 return Err(BidrlError::Http {
@@ -203,9 +216,18 @@ impl BidrlClient {
                         || status.is_server_error()
                         || status == StatusCode::REQUEST_TIMEOUT;
 
+                    let retry_after = if status == StatusCode::TOO_MANY_REQUESTS
+                        || status == StatusCode::SERVICE_UNAVAILABLE
+                    {
+                        parse_retry_after(r.headers())
+                    } else {
+                        None
+                    };
+
                     let body = r.text().await.unwrap_or_default();
                     if retryable && attempt <= self.config.max_retries {
-                        self.backoff(attempt, url, &format!("HTTP {status}")).await;
+                        self.backoff(attempt, url, &format!("HTTP {status}"), retry_after)
+                            .await;
                         continue;
                     }
 
@@ -219,7 +241,7 @@ impl BidrlClient {
                     let retryable =
                         source.is_timeout() || source.is_connect() || source.is_request();
                     if retryable && attempt <= self.config.max_retries {
-                        self.backoff(attempt, url, &source.to_string()).await;
+                        self.backoff(attempt, url, &source.to_string(), None).await;
                         continue;
                     }
                     return Err(BidrlError::Http {
@@ -231,12 +253,15 @@ impl BidrlClient {
         }
     }
 
-    async fn backoff(&self, attempt: u32, url: &str, reason: &str) {
-        let shift = attempt.saturating_sub(1).min(5);
-        let base_ms = self.config.retry_base_delay.as_millis() as u64;
-
-        let jitter_ms = ((url.len() as u64 * 31 + attempt as u64 * 97) % 120) + 25;
-        let delay = Duration::from_millis(base_ms.saturating_mul(1u64 << shift) + jitter_ms);
+    async fn backoff(&self, attempt: u32, url: &str, reason: &str, retry_after: Option<Duration>) {
+        let delay = if let Some(delay) = retry_after {
+            delay
+        } else {
+            let shift = attempt.saturating_sub(1).min(5);
+            let base_ms = self.config.retry_base_delay.as_millis() as u64;
+            let jitter_ms = retry_jitter_ms();
+            Duration::from_millis(base_ms.saturating_mul(1u64 << shift) + jitter_ms)
+        };
         warn!(attempt, %url, %reason, delay_ms = delay.as_millis() as u64, "retrying request");
         tokio::time::sleep(delay).await;
     }
@@ -287,8 +312,11 @@ impl BidrlClient {
             .await?;
 
         let total_pages = first.total_pages.max(1);
-        let mut all_items: Vec<Listing> =
-            first.items.into_iter().map(RawItem::into_listing).collect();
+        let mut all_items: Vec<Listing> = first
+            .items
+            .into_iter()
+            .filter_map(RawItem::into_listing)
+            .collect();
 
         if total_pages <= 1 {
             return Ok(all_items);
@@ -304,7 +332,10 @@ impl BidrlClient {
                         .await?;
                     Ok::<(u32, Vec<Listing>), BidrlError>((
                         page,
-                        resp.items.into_iter().map(RawItem::into_listing).collect(),
+                        resp.items
+                            .into_iter()
+                            .filter_map(RawItem::into_listing)
+                            .collect(),
                     ))
                 }
             })
@@ -392,7 +423,11 @@ impl AuctionSource for BidrlClient {
                             self.fetch_items_chunked(auction_id, show_closed, fallback_chunk)
                                 .await
                         } else {
-                            Ok(resp.items.into_iter().map(RawItem::into_listing).collect())
+                            Ok(resp
+                                .items
+                                .into_iter()
+                                .filter_map(RawItem::into_listing)
+                                .collect())
                         }
                     }
                     Err(err) => {
@@ -429,17 +464,22 @@ impl AuctionSource for BidrlClient {
             total: resp.total,
             page: resp.page.max(1),
             total_pages: resp.total_pages.max(1),
-            items: resp.items.into_iter().map(RawItem::into_listing).collect(),
+            items: resp
+                .items
+                .into_iter()
+                .filter_map(RawItem::into_listing)
+                .collect(),
         })
     }
 
     async fn get_item_detail(&self, item_id: u64, auction_id: u64) -> Result<ListingDetail> {
+        let url = self.url("/api/ItemData");
         let form = [
             ("item_id", item_id.to_string()),
             ("auction_id", auction_id.to_string()),
         ];
         let raw: RawItemDetail = self.post_form_json("/api/ItemData", &form).await?;
-        Ok(raw.into_detail())
+        raw.into_detail(&url)
     }
 
     async fn list_categories(&self) -> Result<Vec<Category>> {
@@ -657,8 +697,8 @@ struct RawItem {
 }
 
 impl RawItem {
-    fn into_listing(self) -> Listing {
-        let id = self.id.unwrap_or(0);
+    fn into_listing(self) -> Option<Listing> {
+        let id = self.id.filter(|&id| id > 0)?;
         let auction_id = self.auction_id.unwrap_or(0);
         let url = if self.item_url.is_empty() {
             format!("https://www.bidrl.com/auction/{auction_id}/item/{id}/")
@@ -679,7 +719,7 @@ impl RawItem {
             })
             .collect();
 
-        Listing {
+        Some(Listing {
             id,
             auction_id,
             lot_number: clean_text(&self.lot_number),
@@ -716,7 +756,7 @@ impl RawItem {
             next_bid_all_in: 0.0,
             retail_discount_pct: None,
             est_gross_spread: None,
-        }
+        })
     }
 }
 
@@ -781,6 +821,8 @@ struct RawItemDetail {
     #[serde(default, deserialize_with = "de_opt_i64")]
     end_time: Option<i64>,
     #[serde(default, deserialize_with = "de_opt_i64")]
+    timezone: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     time_offset: Option<i64>,
     #[serde(default, deserialize_with = "de_string")]
     end_time_display: String,
@@ -809,8 +851,13 @@ struct RawItemDetail {
 }
 
 impl RawItemDetail {
-    fn into_detail(self) -> ListingDetail {
-        let id = self.id.unwrap_or(0);
+    fn into_detail(self, request_url: &str) -> Result<ListingDetail> {
+        let Some(id) = self.id.filter(|&id| id > 0) else {
+            return Err(BidrlError::InvalidResponse {
+                url: request_url.to_string(),
+                message: "missing or invalid item id".to_string(),
+            });
+        };
         let auction_id = self.auction_id.unwrap_or(0);
         let tax_rate_pct = if self.tax_rate > 0.0 {
             self.tax_rate
@@ -845,7 +892,7 @@ impl RawItemDetail {
             })
             .collect();
 
-        ListingDetail {
+        Ok(ListingDetail {
             id,
             auction_id,
             lot_number: clean_text(&self.lot_number),
@@ -867,7 +914,10 @@ impl RawItemDetail {
             has_reserve: self.has_reserve,
             reserve_met: self.reserve_met,
             bidding_status: clean_text(&self.bidding_status),
-            end_time: adjust_item_ts(self.end_time_unix.or(self.end_time), self.time_offset),
+            end_time: adjust_item_ts(
+                self.end_time_unix.or(self.end_time),
+                self.time_offset.or(self.timezone),
+            ),
             end_time_display: clean_text(&self.end_time_display),
             address: clean_text(&self.mapping_address),
             city: clean_text(&self.mapping_city),
@@ -886,7 +936,7 @@ impl RawItemDetail {
             next_bid_all_in: 0.0,
             retail_discount_pct: None,
             est_gross_spread: None,
-        }
+        })
     }
 }
 
@@ -926,6 +976,26 @@ struct RawAffiliate {
     aff_phone: String,
     #[serde(default, deserialize_with = "de_string")]
     aff_email: String,
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let seconds = value.trim().parse::<u64>().ok()?.min(60);
+    Some(Duration::from_secs(seconds))
+}
+
+fn retry_jitter_ms() -> u64 {
+    let sequence = RETRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x % 120) + 25
 }
 
 fn de_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
