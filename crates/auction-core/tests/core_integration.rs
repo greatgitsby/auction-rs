@@ -1,8 +1,8 @@
-use bidrl_core::{
-    Auction, AuctionFilter, AuctionSort, AuctionSource, AuctionStatus, BidrlClient, BidrlError,
-    ClientConfig, Condition, DiskCache, EnrichmentPipeline, FetchEngine, FetchOptions,
-    ItemsPageStrategy, Listing, ListingFilter, ListingSort, ShowClosed, compute_all_in,
-    sort_auctions, sort_listings,
+use auction_core::{
+    Auction, AuctionError, AuctionFilter, AuctionSort, AuctionSource, AuctionStatus,
+    BidgalleryClient, ClientConfig, Condition, DiskCache, EnrichmentPipeline, FetchEngine,
+    FetchOptions, ItemsPageStrategy, Listing, ListingFilter, ListingSort, ShowClosed, Site,
+    compute_all_in, sort_auctions, sort_listings,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -256,7 +256,7 @@ fn client_config(base_url: &str) -> ClientConfig {
         auctions_per_page: 500,
         items_page_strategy: ItemsPageStrategy::AllWithFallback(500),
         page_concurrency: 4,
-        ..ClientConfig::default()
+        ..ClientConfig::for_site(Site::Bidrl)
     }
 }
 
@@ -269,7 +269,7 @@ fn raw_item(id: u64, title: &str) -> Value {
     })
 }
 
-fn default_options(cache_policy: bidrl_core::CachePolicy) -> FetchOptions {
+fn default_options(cache_policy: auction_core::CachePolicy) -> FetchOptions {
     FetchOptions {
         concurrency: 4,
         cache_policy,
@@ -299,7 +299,7 @@ fn temp_cache_dir(label: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "bidrl_it_{label}_{}_{}_{}",
+        "auction_it_{label}_{}_{}_{}",
         std::process::id(),
         sequence,
         nanos
@@ -341,13 +341,16 @@ async fn clean_text_and_enrichment_end_to_end() {
             MockResponse::json(404, "{}")
         }
     });
-    let client = Arc::new(BidrlClient::new(client_config(&server.base_url())).unwrap());
-    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(0.0));
+    let client = Arc::new(BidgalleryClient::new(
+        Site::Bidrl,
+        client_config(&server.base_url()),
+    ));
+    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(Some(0.0)));
     let engine = FetchEngine::new(client, None, pipeline);
     let report = engine
         .fetch_listings(
-            vec![bidrl_core::AuctionTarget::by_id(100)],
-            &default_options(bidrl_core::CachePolicy::Disabled),
+            vec![auction_core::AuctionTarget::by_id(100)],
+            &default_options(auction_core::CachePolicy::Disabled),
             |_| {},
         )
         .await;
@@ -437,7 +440,7 @@ async fn all_with_fallback_reassembles_chunked_pages_and_filters_bogus_ids() {
     let server = MockServer::start(handler);
     let mut config = client_config(&server.base_url());
     config.items_page_strategy = ItemsPageStrategy::AllWithFallback(3);
-    let client = BidrlClient::new(config).unwrap();
+    let client = BidgalleryClient::new(Site::Bidrl, config);
 
     let listings = client
         .list_auction_items(100, ShowClosed::Open)
@@ -488,7 +491,10 @@ async fn http_200_error_payloads_are_rejected_as_invalid_response() {
         }
     };
     let server = MockServer::start(handler);
-    let client = Arc::new(BidrlClient::new(client_config(&server.base_url())).unwrap());
+    let client = Arc::new(BidgalleryClient::new(
+        Site::Bidrl,
+        client_config(&server.base_url()),
+    ));
     let pipeline = Arc::new(EnrichmentPipeline::default());
     let engine = FetchEngine::new(client, None, pipeline);
 
@@ -498,7 +504,7 @@ async fn http_200_error_payloads_are_rejected_as_invalid_response() {
             .await
             .expect_err("invalid payload must fail");
         match err {
-            BidrlError::InvalidResponse { url, message } => {
+            AuctionError::InvalidResponse { url, message } => {
                 assert!(url.ends_with("/api/ItemData"));
                 assert!(!message.is_empty());
             }
@@ -532,8 +538,11 @@ async fn item_detail_tax_override_and_retail_clearing() {
             MockResponse::json(404, "{}")
         }
     });
-    let client = Arc::new(BidrlClient::new(client_config(&server.base_url())).unwrap());
-    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(0.0));
+    let client = Arc::new(BidgalleryClient::new(
+        Site::Bidrl,
+        client_config(&server.base_url()),
+    ));
+    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(Some(0.0)));
     let engine = FetchEngine::new(client, None, Arc::clone(&pipeline));
 
     let api_tax = engine.fetch_item_detail(9, 100, None).await.unwrap();
@@ -576,6 +585,7 @@ async fn item_detail_tax_override_and_retail_clearing() {
     assert!(stale.retail_discount_pct.is_some());
     stale.title = "Plain Widget".to_string();
     stale.description.clear();
+    stale.retail_price = None;
     pipeline.enrich_detail(&mut stale, None);
     assert_eq!(stale.retail_price, None);
     assert_eq!(stale.est_gross_spread, None);
@@ -600,7 +610,7 @@ async fn retry_honors_retry_after_header() {
     let mut config = client_config(&server.base_url());
     config.max_retries = 2;
     config.retry_base_delay = Duration::from_millis(1);
-    let client = BidrlClient::new(config).unwrap();
+    let client = BidgalleryClient::new(Site::Bidrl, config);
     let started = Instant::now();
     let categories = client.list_categories().await.unwrap();
     let elapsed = started.elapsed();
@@ -638,7 +648,7 @@ async fn retry_recovers_after_server_errors_and_concurrent_retries_succeed() {
     let mut config = client_config(&server.base_url());
     config.max_retries = 3;
     config.retry_base_delay = Duration::from_millis(5);
-    let client = BidrlClient::new(config).unwrap();
+    let client = BidgalleryClient::new(Site::Bidrl, config);
     let listings = client
         .list_auction_items(100, ShowClosed::Open)
         .await
@@ -670,7 +680,7 @@ async fn retry_recovers_after_server_errors_and_concurrent_retries_succeed() {
     let mut concurrent_config = client_config(&concurrent_server.base_url());
     concurrent_config.max_retries = 3;
     concurrent_config.retry_base_delay = Duration::from_millis(20);
-    let concurrent_client = BidrlClient::new(concurrent_config).unwrap();
+    let concurrent_client = BidgalleryClient::new(Site::Bidrl, concurrent_config);
     let first = concurrent_client.list_auction_items(100, ShowClosed::Open);
     let second = concurrent_client.list_auction_items(100, ShowClosed::Open);
     let (first_result, second_result) = tokio::join!(first, second);
@@ -737,14 +747,14 @@ fn cache_ttl_schema_mismatch_key_validation_and_temp_cleanup() {
         "null\0byte",
     ] {
         let put_error = cache.put(key, &"bad").unwrap_err();
-        assert!(matches!(put_error, BidrlError::Cache(_)));
+        assert!(matches!(put_error, AuctionError::Cache(_)));
         assert!(cache.get::<String>(key, Duration::from_secs(60)).is_none());
     }
     assert!(!dir.parent().unwrap().join("escape.bin").exists());
 
     std::fs::create_dir_all(dir.join("blocked.bin")).unwrap();
     let rename_error = cache.put("blocked", &"value").unwrap_err();
-    assert!(matches!(rename_error, BidrlError::Io(_)));
+    assert!(matches!(rename_error, AuctionError::Io(_)));
     let temporary_leftovers: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -782,14 +792,17 @@ async fn cache_hit_backfills_target_metadata_without_extra_http() {
     });
     let dir = temp_cache_dir("backfill");
     let cache = Arc::new(DiskCache::open(dir.clone()).unwrap());
-    let client = Arc::new(BidrlClient::new(client_config(&server.base_url())).unwrap());
-    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(0.0));
+    let client = Arc::new(BidgalleryClient::new(
+        Site::Bidrl,
+        client_config(&server.base_url()),
+    ));
+    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(Some(0.0)));
     let engine = FetchEngine::new(Arc::clone(&client), Some(cache), pipeline);
-    let options = default_options(bidrl_core::CachePolicy::Ttl(Duration::from_secs(60)));
+    let options = default_options(auction_core::CachePolicy::Ttl(Duration::from_secs(60)));
 
     let first = engine
         .fetch_listings(
-            vec![bidrl_core::AuctionTarget::by_id(100)],
+            vec![auction_core::AuctionTarget::by_id(100)],
             &options,
             |_| {},
         )
@@ -803,7 +816,7 @@ async fn cache_hit_backfills_target_metadata_without_extra_http() {
     assert_eq!(first_listing.state, "");
     assert_eq!(first_listing.auction_title, "");
 
-    let target = bidrl_core::AuctionTarget {
+    let target = auction_core::AuctionTarget {
         id: 100,
         affiliate_name: "Turlock".to_string(),
         city: "Turlock".to_string(),
@@ -868,6 +881,7 @@ fn make_listing(
         buy_now: None,
         bid_count: 0,
         buyer_premium_pct: 0.0,
+        tax_rate_pct: 0.0,
         convenience_fee: 0.0,
         has_reserve: false,
         reserve_met: false,
@@ -1152,7 +1166,7 @@ async fn timestamp_quirks_are_preserved_end_to_end() {
         }
         _ => MockResponse::json(404, "{}"),
     });
-    let client = BidrlClient::new(client_config(&server.base_url())).unwrap();
+    let client = BidgalleryClient::new(Site::Bidrl, client_config(&server.base_url()));
 
     let past = client.list_auctions(true).await.unwrap();
     assert_eq!(past.len(), 1);
@@ -1251,7 +1265,7 @@ async fn placeholder_categories_and_affiliates_are_filtered_out() {
         ("POST", "/api/affiliatedirectory") => MockResponse::ok_json(affiliates_body.clone()),
         _ => MockResponse::json(404, "{}"),
     });
-    let client = BidrlClient::new(client_config(&server.base_url())).unwrap();
+    let client = BidgalleryClient::new(Site::Bidrl, client_config(&server.base_url()));
 
     let categories = client.list_categories().await.unwrap();
     let category_names: Vec<&str> = categories

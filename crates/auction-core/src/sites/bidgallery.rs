@@ -1,269 +1,33 @@
-use crate::error::{BidrlError, Result};
+use crate::de::{
+    de_bool_loose, de_f64, de_opt_i64, de_opt_timestamp, de_opt_u64, de_string, de_u32,
+};
+use crate::error::{AuctionError, Result};
+use crate::http::{ClientConfig, HttpClient, ItemsPageStrategy};
 use crate::model::{
     Affiliate, Auction, AuctionStatus, BidHistoryEntry, Category, Condition, Listing,
     ListingDetail, ShowClosed,
 };
+use crate::site::Site;
+use crate::source::{AuctionSource, RemoteSearchResult};
 use crate::text::clean_text;
-use chrono::NaiveDateTime;
 use futures::stream::{self, StreamExt};
-use reqwest::StatusCode;
+use regex::Regex;
 use serde::Deserialize;
-use serde::de::{self, Deserializer, Visitor};
-use std::fmt;
-use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, warn};
-
-static RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-pub const DEFAULT_BASE_URL: &str = "https://www.bidrl.com";
-
-#[derive(Debug, Clone, Copy)]
-pub enum ItemsPageStrategy {
-    AllWithFallback(u32),
-
-    Chunked(u32),
-}
-
-impl Default for ItemsPageStrategy {
-    fn default() -> Self {
-        Self::AllWithFallback(500)
-    }
-}
+use std::sync::OnceLock;
+use tracing::debug;
 
 #[derive(Debug, Clone)]
-pub struct ClientConfig {
-    pub base_url: String,
-    pub timeout: Duration,
-    pub connect_timeout: Duration,
-    pub max_retries: u32,
-    pub retry_base_delay: Duration,
-    pub user_agent: String,
-    pub pool_max_idle_per_host: usize,
-    pub auctions_per_page: u32,
-    pub items_page_strategy: ItemsPageStrategy,
-    pub page_concurrency: usize,
+pub struct BidgalleryClient {
+    site: Site,
+    http: HttpClient,
 }
 
-impl Default for ClientConfig {
-    fn default() -> Self {
+impl BidgalleryClient {
+    pub fn new(site: Site, config: ClientConfig) -> Self {
         Self {
-            base_url: DEFAULT_BASE_URL.to_string(),
-            timeout: Duration::from_secs(30),
-            connect_timeout: Duration::from_secs(10),
-            max_retries: 3,
-            retry_base_delay: Duration::from_millis(250),
-            user_agent: format!(
-                "bidrl-cli/{} (+https://www.bidrl.com)",
-                env!("CARGO_PKG_VERSION")
-            ),
-            pool_max_idle_per_host: 32,
-            auctions_per_page: 500,
-            items_page_strategy: ItemsPageStrategy::default(),
-            page_concurrency: 6,
+            site,
+            http: HttpClient::new(config),
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct RemoteSearchResult {
-    pub total: u32,
-    pub page: u32,
-    pub total_pages: u32,
-    pub items: Vec<Listing>,
-}
-
-pub trait AuctionSource: Send + Sync {
-    fn list_auctions(&self, past_sales: bool) -> impl Future<Output = Result<Vec<Auction>>> + Send;
-
-    fn list_auction_items(
-        &self,
-        auction_id: u64,
-        show_closed: ShowClosed,
-    ) -> impl Future<Output = Result<Vec<Listing>>> + Send;
-
-    fn search_items_remote(
-        &self,
-        keyword: &str,
-        page: u32,
-        per_page: u32,
-    ) -> impl Future<Output = Result<RemoteSearchResult>> + Send;
-
-    fn get_item_detail(
-        &self,
-        item_id: u64,
-        auction_id: u64,
-    ) -> impl Future<Output = Result<ListingDetail>> + Send;
-
-    fn list_categories(&self) -> impl Future<Output = Result<Vec<Category>>> + Send;
-
-    fn list_affiliates(&self) -> impl Future<Output = Result<Vec<Affiliate>>> + Send;
-}
-
-#[derive(Debug, Clone)]
-pub struct BidrlClient {
-    http: Arc<OnceLock<reqwest::Client>>,
-    http_init: Arc<Mutex<()>>,
-    config: ClientConfig,
-}
-
-impl BidrlClient {
-    pub fn new(config: ClientConfig) -> Result<Self> {
-        Ok(Self {
-            http: Arc::new(OnceLock::new()),
-            http_init: Arc::new(Mutex::new(())),
-            config,
-        })
-    }
-
-    pub fn with_defaults() -> Result<Self> {
-        Self::new(ClientConfig::default())
-    }
-
-    pub fn config(&self) -> &ClientConfig {
-        &self.config
-    }
-
-    fn http(&self) -> Result<&reqwest::Client> {
-        if let Some(client) = self.http.get() {
-            return Ok(client);
-        }
-        let _guard = self
-            .http_init
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(client) = self.http.get() {
-            return Ok(client);
-        }
-        let built = reqwest::Client::builder()
-            .user_agent(&self.config.user_agent)
-            .timeout(self.config.timeout)
-            .connect_timeout(self.config.connect_timeout)
-            .pool_max_idle_per_host(self.config.pool_max_idle_per_host)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .gzip(true)
-            .deflate(true)
-            .brotli(true)
-            .build()
-            .map_err(|source| BidrlError::Http {
-                url: self.config.base_url.clone(),
-                source,
-            })?;
-        let client = self.http.get_or_init(|| built);
-        Ok(client)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!(
-            "{}/{}",
-            self.config.base_url.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        )
-    }
-
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = self.url(path);
-        let http = self.http()?;
-        let bytes = self.send_with_retry(&url, || http.get(&url)).await?;
-        serde_json::from_slice(&bytes).map_err(|source| BidrlError::Json { url, source })
-    }
-
-    async fn post_form_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        form: &[(&str, String)],
-    ) -> Result<T> {
-        let url = self.url(path);
-        let http = self.http()?;
-        let bytes = self
-            .send_with_retry(&url, || http.post(&url).form(form))
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|source| BidrlError::Json { url, source })
-    }
-
-    async fn send_with_retry<F>(&self, url: &str, build_req: F) -> Result<bytes::Bytes>
-    where
-        F: Fn() -> reqwest::RequestBuilder,
-    {
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            let resp = build_req().send().await;
-
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    if status.is_success() {
-                        match r.bytes().await {
-                            Ok(b) => return Ok(b),
-                            Err(source) => {
-                                if attempt <= self.config.max_retries {
-                                    self.backoff(attempt, url, &source.to_string(), None).await;
-                                    continue;
-                                }
-                                return Err(BidrlError::Http {
-                                    url: url.to_string(),
-                                    source,
-                                });
-                            }
-                        }
-                    }
-
-                    let retryable = status == StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error()
-                        || status == StatusCode::REQUEST_TIMEOUT;
-
-                    let retry_after = if status == StatusCode::TOO_MANY_REQUESTS
-                        || status == StatusCode::SERVICE_UNAVAILABLE
-                    {
-                        parse_retry_after(r.headers())
-                    } else {
-                        None
-                    };
-
-                    let body = r.text().await.unwrap_or_default();
-                    if retryable && attempt <= self.config.max_retries {
-                        self.backoff(attempt, url, &format!("HTTP {status}"), retry_after)
-                            .await;
-                        continue;
-                    }
-
-                    return Err(BidrlError::HttpStatus {
-                        url: url.to_string(),
-                        status: status.as_u16(),
-                        body: body.chars().take(240).collect(),
-                    });
-                }
-                Err(source) => {
-                    let retryable =
-                        source.is_timeout() || source.is_connect() || source.is_request();
-                    if retryable && attempt <= self.config.max_retries {
-                        self.backoff(attempt, url, &source.to_string(), None).await;
-                        continue;
-                    }
-                    return Err(BidrlError::Http {
-                        url: url.to_string(),
-                        source,
-                    });
-                }
-            }
-        }
-    }
-
-    async fn backoff(&self, attempt: u32, url: &str, reason: &str, retry_after: Option<Duration>) {
-        let delay = if let Some(delay) = retry_after {
-            delay
-        } else {
-            let shift = attempt.saturating_sub(1).min(5);
-            let base_ms = self.config.retry_base_delay.as_millis() as u64;
-            let jitter_ms = retry_jitter_ms();
-            Duration::from_millis(base_ms.saturating_mul(1u64 << shift) + jitter_ms)
-        };
-        warn!(attempt, %url, %reason, delay_ms = delay.as_millis() as u64, "retrying request");
-        tokio::time::sleep(delay).await;
     }
 
     async fn fetch_auctions_page(
@@ -280,7 +44,7 @@ impl BidrlClient {
                 if past_sales { "true" } else { "false" }.to_string(),
             ),
         ];
-        self.post_form_json("/api/auctions", &form).await
+        self.http.post_form_json("/api/auctions", &form).await
     }
 
     async fn fetch_items_page(
@@ -297,7 +61,7 @@ impl BidrlClient {
             ("item_type", "itemlist".to_string()),
             ("show_closed", show_closed.as_api_param().to_string()),
         ];
-        self.post_form_json("/api/getitems", &form).await
+        self.http.post_form_json("/api/getitems", &form).await
     }
 
     async fn fetch_items_chunked(
@@ -315,7 +79,7 @@ impl BidrlClient {
         let mut all_items: Vec<Listing> = first
             .items
             .into_iter()
-            .filter_map(RawItem::into_listing)
+            .filter_map(|raw| raw.into_listing(self.site))
             .collect();
 
         if total_pages <= 1 {
@@ -330,16 +94,16 @@ impl BidrlClient {
                     let resp = self
                         .fetch_items_page(auction_id, show_closed, page, &per_page)
                         .await?;
-                    Ok::<(u32, Vec<Listing>), BidrlError>((
+                    Ok::<(u32, Vec<Listing>), AuctionError>((
                         page,
                         resp.items
                             .into_iter()
-                            .filter_map(RawItem::into_listing)
+                            .filter_map(|raw| raw.into_listing(self.site))
                             .collect(),
                     ))
                 }
             })
-            .buffer_unordered(self.config.page_concurrency);
+            .buffer_unordered(self.http.config().page_concurrency);
 
         let mut remaining: Vec<(u32, Vec<Listing>)> =
             Vec::with_capacity((total_pages - 1) as usize);
@@ -355,16 +119,22 @@ impl BidrlClient {
     }
 }
 
-impl AuctionSource for BidrlClient {
+impl AuctionSource for BidgalleryClient {
     async fn list_auctions(&self, past_sales: bool) -> Result<Vec<Auction>> {
-        let per_page = self.config.auctions_per_page;
+        if past_sales && self.site != Site::Bidrl {
+            return Err(AuctionError::Unsupported {
+                site: self.site.name(),
+                reason: "its past-auction list does not respond; pass a closed auction directly, e.g. listings -a <ID> --past",
+            });
+        }
+        let per_page = self.http.config().auctions_per_page;
         let first = self.fetch_auctions_page(past_sales, 1, per_page).await?;
         let total_pages = first.total_pages.max(1);
 
         let mut auctions: Vec<Auction> = first
             .data
             .into_iter()
-            .filter_map(RawAuction::into_auction)
+            .filter_map(|raw| raw.into_auction(self.site))
             .collect();
 
         if total_pages > 1 {
@@ -374,11 +144,11 @@ impl AuctionSource for BidrlClient {
                     let batch: Vec<Auction> = resp
                         .data
                         .into_iter()
-                        .filter_map(RawAuction::into_auction)
+                        .filter_map(|raw| raw.into_auction(self.site))
                         .collect();
-                    Ok::<(u32, Vec<Auction>), BidrlError>((page, batch))
+                    Ok::<(u32, Vec<Auction>), AuctionError>((page, batch))
                 })
-                .buffer_unordered(self.config.page_concurrency);
+                .buffer_unordered(self.http.config().page_concurrency);
 
             let mut rest = Vec::with_capacity((total_pages - 1) as usize);
             while let Some(res) = pages.next().await {
@@ -404,7 +174,7 @@ impl AuctionSource for BidrlClient {
         auction_id: u64,
         show_closed: ShowClosed,
     ) -> Result<Vec<Listing>> {
-        match self.config.items_page_strategy {
+        match self.http.config().items_page_strategy {
             ItemsPageStrategy::AllWithFallback(fallback_chunk) => {
                 match self
                     .fetch_items_page(auction_id, show_closed, 1, "all")
@@ -426,7 +196,7 @@ impl AuctionSource for BidrlClient {
                             Ok(resp
                                 .items
                                 .into_iter()
-                                .filter_map(RawItem::into_listing)
+                                .filter_map(|raw| raw.into_listing(self.site))
                                 .collect())
                         }
                     }
@@ -459,7 +229,7 @@ impl AuctionSource for BidrlClient {
             ("filters[page]", page.max(1).to_string()),
             ("filters[perpage]", per_page.max(1).to_string()),
         ];
-        let resp: RawItemsResponse = self.post_form_json("/api/getitems", &form).await?;
+        let resp: RawItemsResponse = self.http.post_form_json("/api/getitems", &form).await?;
         Ok(RemoteSearchResult {
             total: resp.total,
             page: resp.page.max(1),
@@ -467,23 +237,29 @@ impl AuctionSource for BidrlClient {
             items: resp
                 .items
                 .into_iter()
-                .filter_map(RawItem::into_listing)
+                .filter_map(|raw| raw.into_listing(self.site))
                 .collect(),
         })
     }
 
     async fn get_item_detail(&self, item_id: u64, auction_id: u64) -> Result<ListingDetail> {
-        let url = self.url("/api/ItemData");
+        let url = self.http.url("/api/ItemData");
         let form = [
             ("item_id", item_id.to_string()),
             ("auction_id", auction_id.to_string()),
         ];
-        let raw: RawItemDetail = self.post_form_json("/api/ItemData", &form).await?;
-        raw.into_detail(&url)
+        let raw: RawItemDetail = self.http.post_form_json("/api/ItemData", &form).await?;
+        raw.into_detail(self.site, &url)
     }
 
     async fn list_categories(&self) -> Result<Vec<Category>> {
-        let raw: Vec<RawCategory> = self.get_json("/api/categories").await?;
+        if self.site == Site::AuctionNation {
+            return Err(AuctionError::Unsupported {
+                site: self.site.name(),
+                reason: "lots are not assigned to categories",
+            });
+        }
+        let raw: Vec<RawCategory> = self.http.get_json("/api/categories").await?;
         Ok(raw
             .into_iter()
             .filter_map(|c| {
@@ -504,6 +280,7 @@ impl AuctionSource for BidrlClient {
     async fn list_affiliates(&self) -> Result<Vec<Affiliate>> {
         let form = [("filters[perpage]", "500".to_string())];
         let raw: RawAffiliatesResponse = self
+            .http
             .post_form_json("/api/affiliatedirectory", &form)
             .await?;
         Ok(raw
@@ -576,7 +353,7 @@ struct RawAuction {
 }
 
 impl RawAuction {
-    fn into_auction(self) -> Option<Auction> {
+    fn into_auction(self, site: Site) -> Option<Auction> {
         let id = self.id?;
         let status = if self.completed && self.status.trim().is_empty() {
             AuctionStatus::Closed
@@ -584,7 +361,7 @@ impl RawAuction {
             AuctionStatus::from_raw(&self.status)
         };
         let url = if self.url.is_empty() {
-            format!("https://www.bidrl.com/auction/{id}/bidgallery/")
+            format!("{}/auction/{id}/bidgallery/", site.base_url())
         } else {
             self.url
         };
@@ -642,6 +419,8 @@ struct RawItem {
     title: String,
     #[serde(default, deserialize_with = "de_string")]
     description: String,
+    #[serde(default, deserialize_with = "de_string")]
+    extra_info: String,
     #[serde(default, deserialize_with = "de_u32")]
     quantity: u32,
     #[serde(default, deserialize_with = "de_opt_u64")]
@@ -697,11 +476,11 @@ struct RawItem {
 }
 
 impl RawItem {
-    fn into_listing(self) -> Option<Listing> {
+    fn into_listing(self, site: Site) -> Option<Listing> {
         let id = self.id.filter(|&id| id > 0)?;
         let auction_id = self.auction_id.unwrap_or(0);
         let url = if self.item_url.is_empty() {
-            format!("https://www.bidrl.com/auction/{auction_id}/item/{id}/")
+            format!("{}/auction/{auction_id}/item/{id}/", site.base_url())
         } else {
             self.item_url
         };
@@ -724,7 +503,7 @@ impl RawItem {
             auction_id,
             lot_number: clean_text(&self.lot_number),
             title: clean_text(&self.title),
-            description: clean_text(&self.description),
+            description: lot_description(site, &self.description, &self.extra_info),
             quantity: self.quantity.max(1),
             category_id: self.category_id.filter(|&c| c > 0),
             category_name: clean_text(&self.category_name),
@@ -734,6 +513,7 @@ impl RawItem {
             buy_now: (self.buy_now > 0.0).then_some(self.buy_now),
             bid_count: self.bid_count,
             buyer_premium_pct: self.buyer_premium,
+            tax_rate_pct: stated_tax_rate(&self.description).unwrap_or(0.0),
             convenience_fee: self.convenience_fee,
             has_reserve: self.has_reserve,
             reserve_met: self.reserve_met,
@@ -782,6 +562,8 @@ struct RawItemDetail {
     title: String,
     #[serde(default, deserialize_with = "de_string")]
     item_description: String,
+    #[serde(default, deserialize_with = "de_string")]
+    extra_info: String,
     #[serde(default, deserialize_with = "de_string")]
     auction_title: String,
     #[serde(default, deserialize_with = "de_string")]
@@ -851,9 +633,9 @@ struct RawItemDetail {
 }
 
 impl RawItemDetail {
-    fn into_detail(self, request_url: &str) -> Result<ListingDetail> {
+    fn into_detail(self, site: Site, request_url: &str) -> Result<ListingDetail> {
         let Some(id) = self.id.filter(|&id| id > 0) else {
-            return Err(BidrlError::InvalidResponse {
+            return Err(AuctionError::InvalidResponse {
                 url: request_url.to_string(),
                 message: "missing or invalid item id".to_string(),
             });
@@ -865,7 +647,7 @@ impl RawItemDetail {
             self.tax
         };
         let url = if self.url.is_empty() {
-            format!("https://www.bidrl.com/auction/{auction_id}/item/{id}/")
+            format!("{}/auction/{auction_id}/item/{id}/", site.base_url())
         } else {
             self.url
         };
@@ -897,7 +679,7 @@ impl RawItemDetail {
             auction_id,
             lot_number: clean_text(&self.lot_number),
             title: clean_text(&self.title),
-            description: clean_text(&self.item_description),
+            description: lot_description(site, &self.item_description, &self.extra_info),
             auction_title: clean_text(&self.auction_title),
             category_name: clean_text(&self.category_name),
             current_bid: self.current_bid,
@@ -978,278 +760,67 @@ struct RawAffiliate {
     aff_email: String,
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds = value.trim().parse::<u64>().ok()?.min(60);
-    Some(Duration::from_secs(seconds))
-}
-
-fn retry_jitter_ms() -> u64 {
-    let sequence = RETRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut x = nanos ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    (x % 120) + 25
-}
-
-fn de_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = String;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a string, number, bool, or null")
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<String, E> {
-            Ok(v)
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<String, E> {
-            Ok(String::new())
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<String, E> {
-            Ok(String::new())
-        }
-    }
-    deserializer.deserialize_any(V)
-}
-
-fn de_opt_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = Option<u64>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("optional u64 or numeric string")
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Option<u64>, E> {
-            Ok(Some(v))
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Option<u64>, E> {
-            Ok(u64::try_from(v).ok())
-        }
-        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Option<u64>, E> {
-            Ok((v >= 0.0).then_some(v as u64))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<u64>, E> {
-            let t = v.trim();
-            if t.is_empty() {
-                return Ok(None);
-            }
-            Ok(t.parse::<u64>().ok())
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Option<u64>, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<u64>, E> {
-            Ok(None)
-        }
-        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<u64>, E> {
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(V)
-}
-
 fn adjust_item_ts(ts: Option<i64>, tz_offset: Option<i64>) -> Option<i64> {
     let raw = ts.filter(|&t| t > 0)?;
 
     Some(raw - tz_offset.unwrap_or(0))
 }
 
-fn de_opt_timestamp<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = Option<i64>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("unix timestamp or ISO-8601 datetime string")
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Option<i64>, E> {
-            Ok((v > 0).then_some(v))
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Option<i64>, E> {
-            Ok(i64::try_from(v).ok().filter(|&x| x > 0))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<i64>, E> {
-            let t = v.trim();
-            if t.is_empty() {
-                return Ok(None);
-            }
-            if let Ok(n) = t.parse::<i64>() {
-                return Ok((n > 0).then_some(n));
-            }
-
-            let core = t.get(..19).unwrap_or(t);
-            if let Ok(ndt) = NaiveDateTime::parse_from_str(core, "%Y-%m-%dT%H:%M:%S") {
-                return Ok(Some(ndt.and_utc().timestamp()));
-            }
-            if let Ok(ndt) = NaiveDateTime::parse_from_str(core, "%Y-%m-%d %H:%M:%S") {
-                return Ok(Some(ndt.and_utc().timestamp()));
-            }
-            Ok(None)
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
-        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(V)
+fn stated_tax_rate(raw_description: &str) -> Option<f64> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*(?:</span>)?\s*%\s*Sales Tax")
+            .expect("valid sales tax regex")
+    });
+    re.captures_iter(raw_description)
+        .last()
+        .and_then(|caps| caps[1].parse().ok())
 }
 
-fn de_opt_i64<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = Option<i64>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("optional i64 or numeric string")
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Option<i64>, E> {
-            Ok(Some(v))
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Option<i64>, E> {
-            Ok(i64::try_from(v).ok())
-        }
-        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Option<i64>, E> {
-            Ok(Some(v as i64))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<i64>, E> {
-            let t = v.trim();
-            if t.is_empty() {
-                return Ok(None);
-            }
-            Ok(t.parse::<i64>().ok())
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
-        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<i64>, E> {
-            Ok(None)
-        }
+fn lot_description(site: Site, raw_description: &str, raw_extra_info: &str) -> String {
+    let description = clean_text(raw_description);
+    if site == Site::Bidrl {
+        return description;
     }
-    deserializer.deserialize_any(V)
+
+    static SALE_TERMS: OnceLock<Regex> = OnceLock::new();
+    let sale_terms = SALE_TERMS.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:Item Condition(?: Details)?|Buyer['’]s Premium|Shipping|Notes|Sales Tax)\s*:|\bNotice of Reserves\b",
+        )
+        .expect("valid sale terms regex")
+    });
+    let (seller_text, terms) = match sale_terms.find(&description) {
+        Some(found) => description.split_at(found.start()),
+        None => (description.as_str(), ""),
+    };
+
+    let guarantee_source = format!("{} {terms}", clean_text(raw_extra_info));
+    [
+        guarantee_label(&guarantee_source).unwrap_or(""),
+        seller_text.trim(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(". ")
 }
 
-fn de_u32<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(de_opt_u64(deserializer)?
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0))
-}
-
-fn de_f64<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = f64;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("f64 or numeric string")
-        }
-        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<f64, E> {
-            Ok(if v.is_finite() { v } else { 0.0 })
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<f64, E> {
-            Ok(v as f64)
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<f64, E> {
-            Ok(v as f64)
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<f64, E> {
-            let cleaned = v.trim().trim_start_matches('$').replace(',', "");
-            if cleaned.is_empty() {
-                return Ok(0.0);
-            }
-            Ok(cleaned
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0))
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<f64, E> {
-            Ok(0.0)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<f64, E> {
-            Ok(0.0)
-        }
-        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<f64, E> {
-            Ok(0.0)
-        }
-    }
-    deserializer.deserialize_any(V)
-}
-
-fn de_bool_loose<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = bool;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("bool, 0/1 integer, or string")
-        }
-        fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<bool, E> {
-            Ok(v)
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<bool, E> {
-            Ok(v != 0)
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<bool, E> {
-            Ok(v != 0)
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<bool, E> {
-            Ok(matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "y"
-            ))
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<bool, E> {
-            Ok(false)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<bool, E> {
-            Ok(false)
-        }
-    }
-    deserializer.deserialize_any(V)
+fn guarantee_label(text: &str) -> Option<&'static str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?P<as_is>\bas[- ]is\b)|(?P<day>\b24[- ]hour guarante)|(?P<two_day>\b2[- ]day guarantee)|(?P<premise>\bon premise guarantee)",
+        )
+        .expect("valid guarantee regex")
+    });
+    let caps = re.captures(text)?;
+    [
+        ("as_is", "AS-IS"),
+        ("day", "24 Hour Guarantee"),
+        ("two_day", "2 Day Guarantee"),
+        ("premise", "On Premise Guarantee"),
+    ]
+    .into_iter()
+    .find_map(|(group, label)| caps.name(group).map(|_| label))
 }

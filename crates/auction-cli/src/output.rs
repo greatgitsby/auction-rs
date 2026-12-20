@@ -1,6 +1,6 @@
 use crate::cli::OutputFormat;
 use anyhow::Result;
-use bidrl_core::{Auction, CacheStats, Category, Condition, Listing, ListingDetail};
+use auction_core::{Auction, CacheStats, Category, Condition, Listing, ListingDetail, Site};
 use comfy_table::{
     Cell, CellAlignment, Color, ContentArrangement, Table, modifiers::UTF8_ROUND_CORNERS,
     presets::UTF8_FULL,
@@ -66,8 +66,8 @@ pub fn write_auctions(auctions: &[Auction], format: OutputFormat, now_ts: i64) -
             for a in auctions {
                 let rem = a.seconds_remaining(now_ts);
                 let status_color = match a.status {
-                    bidrl_core::AuctionStatus::Open => Color::Green,
-                    bidrl_core::AuctionStatus::Upcoming => Color::Yellow,
+                    auction_core::AuctionStatus::Open => Color::Green,
+                    auction_core::AuctionStatus::Upcoming => Color::Yellow,
                     _ => Color::DarkGrey,
                 };
                 table.add_row(vec![
@@ -125,6 +125,8 @@ pub fn write_listings(
                 "est_gross_spread",
                 "bid_count",
                 "buyer_premium_pct",
+                "tax_rate_pct",
+                "lot_fee",
                 "quantity",
                 "category",
                 "affiliate",
@@ -156,6 +158,8 @@ pub fn write_listings(
                         .unwrap_or_default(),
                     it.bid_count.to_string(),
                     format!("{:.2}", it.buyer_premium_pct),
+                    format!("{:.3}", it.tax_rate_pct),
+                    format!("{:.2}", it.convenience_fee),
                     it.quantity.to_string(),
                     it.category_name.clone(),
                     it.affiliate_name.clone(),
@@ -374,9 +378,10 @@ pub fn write_item_detail(
             table.add_row(vec![
                 "Fees & Landed",
                 &format!(
-                    "BP: {:.1}% | Tax: {:.3}% | All-In Now: ${:.2} | Next Bid All-In: ${:.2}",
+                    "BP: {:.1}% | Tax: {:.3}% | Fee: ${:.2} | All-In Now: ${:.2} | Next Bid All-In: ${:.2}",
                     detail.buyer_premium_pct,
                     detail.tax_rate_pct,
+                    detail.convenience_fee,
                     detail.all_in_cost,
                     detail.next_bid_all_in
                 ),
@@ -489,6 +494,56 @@ pub fn write_locations(locations: &[LocationSummary], format: OutputFormat) -> R
                     Cell::new(l.open_auctions).set_alignment(CellAlignment::Right),
                     Cell::new(l.open_items).set_alignment(CellAlignment::Right),
                 ]);
+            }
+            writeln!(out, "{table}")?;
+        }
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct SiteSummary {
+    id: &'static str,
+    name: &'static str,
+    url: &'static str,
+    notes: &'static str,
+}
+
+pub fn write_sites(format: OutputFormat) -> Result<()> {
+    let sites = Site::ALL.map(|site| SiteSummary {
+        id: site.id(),
+        name: site.name(),
+        url: site.home_url(),
+        notes: site.notes(),
+    });
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    match format {
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(&mut out, &sites)?;
+            writeln!(out)?;
+        }
+        OutputFormat::Jsonl => {
+            for site in &sites {
+                serde_json::to_writer(&mut out, site)?;
+                writeln!(out)?;
+            }
+        }
+        OutputFormat::Csv => {
+            let mut wtr = csv::Writer::from_writer(&mut out);
+            for site in &sites {
+                wtr.serialize(site)?;
+            }
+            wtr.flush()?;
+        }
+        OutputFormat::Table => {
+            let mut table = new_table();
+            table.set_header(vec!["--site", "Name", "URL", "Notes"]);
+            for site in &sites {
+                table.add_row(vec![site.id, site.name, site.url, site.notes]);
             }
             writeln!(out, "{table}")?;
         }
@@ -648,6 +703,7 @@ fn short_condition(c: Condition) -> &'static str {
     match c {
         Condition::Sealed => "sealed",
         Condition::New => "new",
+        Condition::LikeNew => "like-new",
         Condition::OpenBox => "open",
         Condition::PowersOn => "pwr-on",
         Condition::Used => "used",
@@ -660,7 +716,7 @@ fn short_condition(c: Condition) -> &'static str {
 fn condition_color(c: Condition) -> Color {
     match c {
         Condition::Sealed | Condition::New => Color::Green,
-        Condition::OpenBox | Condition::PowersOn => Color::Cyan,
+        Condition::LikeNew | Condition::OpenBox | Condition::PowersOn => Color::Cyan,
         Condition::Used => Color::Yellow,
         Condition::Damaged | Condition::PartsOrMissing => Color::Red,
         Condition::Unknown => Color::DarkGrey,

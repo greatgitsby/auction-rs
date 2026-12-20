@@ -1,20 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/bidrl-core",
-    "crates/bidrl-cli",
+    "crates/auction-core",
+    "crates/auction-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "High-performance Rust library and CLI for reading and analyzing BidRL auction listings"
+description = "High-performance Rust library and CLI for reading and analyzing online auction listings"
 
 [workspace.dependencies]
 anyhow = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", default-features = false }
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 comfy-table = "7"
 csv = "1"

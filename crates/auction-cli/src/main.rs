@@ -2,21 +2,21 @@ mod cli;
 mod output;
 
 use anyhow::Result;
-use bidrl_core::{
+use auction_core::{
     Auction, AuctionFetchError, AuctionFilter, AuctionSort, AuctionSource, AuctionStatus,
-    AuctionTarget, BidrlClient, CachePolicy, ClientConfig, DiskCache, EnrichmentPipeline,
-    FetchEngine, FetchOptions, FetchReport, FetchStats, Listing, ListingSort, ShowClosed,
+    AuctionTarget, CachePolicy, ClientConfig, DiskCache, EnrichmentPipeline, FetchEngine,
+    FetchOptions, FetchReport, FetchStats, Listing, ListingSort, ShowClosed, Site, SiteAdapter,
 };
 use chrono::Utc;
 use clap::Parser;
 use cli::{
     AuctionsArgs, CacheAction, Cli, Command, DealsArgs, ItemArgs, ListingsArgs, LocationsArgs,
-    OutputFormat, SearchArgs, WatchArgs, parse_auction_id, parse_item_ref, status_arg_to_filter,
+    OutputFormat, SearchArgs, WatchArgs, status_arg_to_filter,
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use output::{
     LocationSummary, format_remaining, truncate, write_auctions, write_cache_stats,
-    write_categories, write_item_detail, write_listings, write_locations,
+    write_categories, write_item_detail, write_listings, write_locations, write_sites,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,6 +45,20 @@ async fn main() -> Result<()> {
         return run_cache(&disk_cache, &args.action, cli.output);
     }
 
+    if matches!(cli.command, Command::Sites) {
+        return write_sites(cli.output);
+    }
+
+    let Some(site) = cli.site.map(Site::from) else {
+        anyhow::bail!(
+            "choose an auction site with --site or AUCTION_SITE: {}",
+            Site::ALL.map(Site::id).join(", ")
+        );
+    };
+    let concurrency = cli
+        .concurrency
+        .unwrap_or_else(|| site.default_concurrency());
+
     let cache = if cli.no_cache {
         None
     } else {
@@ -52,7 +66,7 @@ async fn main() -> Result<()> {
             Some(dir) => DiskCache::open(dir)?,
             None => DiskCache::open_default()?,
         };
-        Some(Arc::new(disk_cache))
+        Some(Arc::new(disk_cache.for_site(site)))
     };
 
     let cache_policy = if cli.no_cache {
@@ -65,15 +79,14 @@ async fn main() -> Result<()> {
 
     let mut client_cfg = ClientConfig {
         timeout: cli.timeout,
-        pool_max_idle_per_host: cli.concurrency.max(16) * 2,
-        ..ClientConfig::default()
+        pool_max_idle_per_host: concurrency.max(16) * 2,
+        ..ClientConfig::for_site(site)
     };
     if let Some(base_url) = cli.base_url.clone() {
         client_cfg.base_url = base_url;
     }
-    let client = Arc::new(BidrlClient::new(client_cfg)?);
-    let default_tax_rate = cli.tax_rate.unwrap_or(0.0);
-    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(default_tax_rate));
+    let client = Arc::new(SiteAdapter::new(site, client_cfg));
+    let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(cli.tax_rate));
     let engine = FetchEngine::new(Arc::clone(&client), cache, Arc::clone(&pipeline));
 
     match cli.command {
@@ -83,9 +96,10 @@ async fn main() -> Result<()> {
         Command::Listings(args) => {
             run_listings(
                 &engine,
+                site,
                 &args,
                 cache_policy,
-                cli.concurrency,
+                concurrency,
                 cli.output,
                 cli.quiet,
             )
@@ -94,10 +108,11 @@ async fn main() -> Result<()> {
         Command::Search(args) => {
             run_search(
                 &engine,
+                site,
                 &pipeline,
                 &args,
                 cache_policy,
-                cli.concurrency,
+                concurrency,
                 cli.output,
                 cli.quiet,
             )
@@ -106,23 +121,24 @@ async fn main() -> Result<()> {
         Command::Deals(args) => {
             run_deals(
                 &engine,
+                site,
                 &args,
                 cache_policy,
-                cli.concurrency,
+                concurrency,
                 cli.output,
                 cli.quiet,
             )
             .await
         }
-        Command::Item(args) => run_item(&engine, &args, cli.tax_rate, cli.output).await,
+        Command::Item(args) => run_item(&engine, site, &args, cli.tax_rate, cli.output).await,
         Command::Watch(args) => {
-            run_watch(&engine, &args, cli.concurrency, cli.output, cli.quiet).await
+            run_watch(&engine, site, &args, concurrency, cli.output, cli.quiet).await
         }
         Command::Locations(args) => {
             run_locations(&engine, &args, cache_policy, cli.output, cli.quiet).await
         }
         Command::Categories => run_categories(&engine, cache_policy, cli.output).await,
-        Command::Cache(_) => unreachable!(),
+        Command::Cache(_) | Command::Sites => unreachable!(),
     }
 }
 
@@ -163,6 +179,7 @@ async fn run_auctions<S: AuctionSource>(
         keyword: args.keyword.clone(),
         min_items: args.min_items,
         ending_within: args.ending_within,
+        lots_may_end_within: None,
         include_empty: args.include_empty,
     };
 
@@ -190,8 +207,10 @@ async fn run_auctions<S: AuctionSource>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_listings<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     args: &ListingsArgs,
     policy: CachePolicy,
     concurrency: usize,
@@ -208,6 +227,7 @@ async fn run_listings<S: AuctionSource>(
 
     let targets = resolve_targets(
         engine,
+        site,
         &args.auctions,
         args.all,
         args.past,
@@ -223,7 +243,7 @@ async fn run_listings<S: AuctionSource>(
 
     if targets.is_empty() {
         anyhow::bail!(
-            "No auctions matched. Pass --auction <ID>, --all, or a location filter like --affiliate Turlock."
+            "No auctions matched. Pass --auction <ID>, --all, or a location filter like --city Phoenix."
         );
     }
 
@@ -257,8 +277,10 @@ async fn run_listings<S: AuctionSource>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_search<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     pipeline: &EnrichmentPipeline,
     args: &SearchArgs,
     policy: CachePolicy,
@@ -270,6 +292,7 @@ async fn run_search<S: AuctionSource>(
     let resolve_now_ts = Utc::now().timestamp();
 
     let needs_local = args.local
+        || !engine.source().supports_remote_search()
         || args.past
         || args.filter.regex
         || !args.filter.exclude.is_empty()
@@ -324,6 +347,7 @@ async fn run_search<S: AuctionSource>(
 
     let targets = resolve_targets(
         engine,
+        site,
         &[],
         true,
         args.past,
@@ -370,8 +394,10 @@ async fn run_search<S: AuctionSource>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_deals<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     args: &DealsArgs,
     policy: CachePolicy,
     concurrency: usize,
@@ -383,6 +409,7 @@ async fn run_deals<S: AuctionSource>(
 
     let targets = resolve_targets(
         engine,
+        site,
         &args.auctions,
         true,
         false,
@@ -439,11 +466,12 @@ async fn run_deals<S: AuctionSource>(
 
 async fn run_item<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     args: &ItemArgs,
     tax_rate: Option<f64>,
     format: OutputFormat,
 ) -> Result<()> {
-    let (item_id, url_auction_id) = parse_item_ref(&args.item)?;
+    let (item_id, url_auction_id) = site.parse_item_ref(&args.item)?;
     let auction_id = args.auction.or(url_auction_id).unwrap_or(0);
     let detail = engine
         .fetch_item_detail(item_id, auction_id, tax_rate)
@@ -594,6 +622,7 @@ impl WatchWriter {
 
 async fn run_watch<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     args: &WatchArgs,
     concurrency: usize,
     format: OutputFormat,
@@ -610,6 +639,7 @@ async fn run_watch<S: AuctionSource>(
         let now_ts = Utc::now().timestamp();
         let targets = match resolve_targets(
             engine,
+            site,
             &args.auctions,
             true,
             false,
@@ -852,6 +882,7 @@ async fn run_categories<S: AuctionSource>(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_targets<S: AuctionSource>(
     engine: &FetchEngine<S>,
+    site: Site,
     explicit_auctions: &[String],
     all: bool,
     past: bool,
@@ -866,8 +897,8 @@ async fn resolve_targets<S: AuctionSource>(
     if !explicit_auctions.is_empty() {
         let ids: Vec<u64> = explicit_auctions
             .iter()
-            .map(|s| parse_auction_id(s))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|s| site.parse_auction_ref(s))
+            .collect::<auction_core::Result<Vec<_>>>()?;
 
         let mut by_id: HashMap<u64, Auction> = HashMap::new();
         if let CachePolicy::Ttl(_) = policy
@@ -905,7 +936,8 @@ async fn resolve_targets<S: AuctionSource>(
         city: city.map(str::to_string),
         keyword: None,
         min_items: Some(1),
-        ending_within,
+        ending_within: None,
+        lots_may_end_within: ending_within,
         include_empty: false,
     };
 

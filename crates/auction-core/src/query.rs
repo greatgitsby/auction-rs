@@ -1,4 +1,4 @@
-use crate::error::{BidrlError, Result};
+use crate::error::{AuctionError, Result};
 use crate::model::{Auction, AuctionStatus, Condition, Listing};
 use regex::{Regex, RegexBuilder};
 use std::cmp::Ordering;
@@ -23,6 +23,7 @@ pub struct AuctionFilter {
     pub keyword: Option<String>,
     pub min_items: Option<u32>,
     pub ending_within: Option<Duration>,
+    pub lots_may_end_within: Option<Duration>,
     pub include_empty: bool,
 }
 
@@ -33,6 +34,9 @@ impl AuctionFilter {
         let city_lc = self.city.as_deref().map(str::to_ascii_lowercase);
         let kw_lc = self.keyword.as_deref().map(str::to_ascii_lowercase);
         let max_rem_secs = self.ending_within.map(|d| d.as_secs() as i64);
+        let first_close_limit = self
+            .lots_may_end_within
+            .map(|d| now_ts.saturating_add(d.as_secs() as i64));
 
         let mut filtered: Vec<Auction> = auctions
             .into_iter()
@@ -80,6 +84,11 @@ impl AuctionFilter {
                         Some(rem) if rem >= 0 && rem <= limit_secs => {}
                         _ => return false,
                     }
+                }
+                if let Some(limit) = first_close_limit
+                    && a.first_close_ts().is_some_and(|close| close > limit)
+                {
+                    return false;
                 }
                 true
             })
@@ -430,7 +439,7 @@ fn compile_ci_regex(pattern: &str) -> Result<Regex> {
     RegexBuilder::new(pattern)
         .case_insensitive(true)
         .build()
-        .map_err(|source| BidrlError::InvalidRegex {
+        .map_err(|source| AuctionError::InvalidRegex {
             pattern: pattern.to_string(),
             source,
         })

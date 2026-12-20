@@ -65,6 +65,14 @@ impl Auction {
             .or_else(|| self.ends_at.filter(|&t| t > 0))
     }
 
+    pub fn first_close_ts(&self) -> Option<i64> {
+        [self.ends_at, self.last_item_closes_at]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > 0)
+            .min()
+    }
+
     pub fn seconds_remaining(&self, now_ts: i64) -> Option<i64> {
         self.effective_end_ts().map(|end| end - now_ts)
     }
@@ -84,6 +92,7 @@ impl Auction {
 pub enum Condition {
     Sealed,
     New,
+    LikeNew,
     OpenBox,
     PowersOn,
     Used,
@@ -98,6 +107,7 @@ impl Condition {
         match self {
             Self::Sealed => "sealed",
             Self::New => "new",
+            Self::LikeNew => "like_new",
             Self::OpenBox => "open_box",
             Self::PowersOn => "powers_on",
             Self::Used => "used",
@@ -131,6 +141,7 @@ pub struct Listing {
     pub buy_now: Option<f64>,
     pub bid_count: u32,
     pub buyer_premium_pct: f64,
+    pub tax_rate_pct: f64,
     pub convenience_fee: f64,
     pub has_reserve: bool,
     pub reserve_met: bool,

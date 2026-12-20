@@ -1,17 +1,17 @@
 [package]
-name = "bidrl-cli"
+name = "auction-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Fast CLI for scanning, searching, and analyzing BidRL auctions for resellers"
+description = "Fast CLI for scanning, searching, and analyzing online auctions for resellers"
 
 [[bin]]
-name = "bidrl"
+name = "auction"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-bidrl-core = { path = "../bidrl-core" }
+auction-core = { path = "../auction-core" }
 chrono.workspace = true
 clap.workspace = true
 comfy-table.workspace = true

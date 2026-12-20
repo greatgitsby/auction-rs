@@ -1,12 +1,13 @@
-use crate::error::{BidrlError, Result};
+use crate::error::{AuctionError, Result};
 use crate::model::{Affiliate, Auction, Category, Listing, ShowClosed};
+use crate::site::Site;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CACHE_SCHEMA_VERSION: u32 = 4;
+const CACHE_SCHEMA_VERSION: u32 = 5;
 
 static TMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -44,13 +45,14 @@ pub struct CacheStats {
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     dir: PathBuf,
+    namespace: String,
 }
 
 impl DiskCache {
     pub fn default_dir() -> PathBuf {
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("bidrl")
+            .join("auction-rs")
     }
 
     pub fn open_default() -> Result<Self> {
@@ -59,7 +61,15 @@ impl DiskCache {
 
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            namespace: String::new(),
+        })
+    }
+
+    pub fn for_site(mut self, site: Site) -> Self {
+        self.namespace = format!("{}_", site.id());
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -67,7 +77,7 @@ impl DiskCache {
     }
 
     fn key_path(&self, key: &str) -> PathBuf {
-        self.dir.join(format!("{key}.bin"))
+        self.dir.join(format!("{}{key}.bin", self.namespace))
     }
 
     pub fn get<T: DeserializeOwned>(&self, key: &str, ttl: Duration) -> Option<T> {
@@ -90,16 +100,21 @@ impl DiskCache {
     }
 
     pub fn put<T: Serialize>(&self, key: &str, payload: &T) -> Result<()> {
-        validate_key(key).map_err(BidrlError::Cache)?;
+        validate_key(key).map_err(AuctionError::Cache)?;
         let env = CacheEnvelope {
             schema_version: CACHE_SCHEMA_VERSION,
             created_at_ms: now_unix_ms(),
             payload,
         };
-        let bytes = postcard::to_allocvec(&env).map_err(|e| BidrlError::Cache(e.to_string()))?;
+        let bytes = postcard::to_allocvec(&env).map_err(|e| AuctionError::Cache(e.to_string()))?;
         let final_path = self.key_path(key);
         let sequence = TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{key}.{}.{}.tmp", std::process::id(), sequence);
+        let tmp_name = format!(
+            ".{}{key}.{}.{}.tmp",
+            self.namespace,
+            std::process::id(),
+            sequence
+        );
         let tmp_path = self.dir.join(tmp_name);
         if let Err(err) = std::fs::write(&tmp_path, &bytes) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -243,7 +258,7 @@ mod tests {
 
     #[test]
     fn roundtrip_cache_envelope() {
-        let tmp = std::env::temp_dir().join(format!("bidrl_test_cache_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("auction_test_cache_{}", std::process::id()));
         let cache = DiskCache::open(tmp.clone()).unwrap();
         let sample = vec![Auction {
             id: 42,

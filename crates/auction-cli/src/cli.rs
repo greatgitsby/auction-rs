@@ -1,17 +1,28 @@
-use bidrl_core::{AuctionSort, AuctionStatus, Condition, ListingFilter, ListingSort};
+use auction_core::{AuctionSort, AuctionStatus, Condition, ListingFilter, ListingSort, Site};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "bidrl",
+    name = "auction",
     version,
-    about = "Fast Rust CLI for reading, searching, and analyzing BidRL auction listings",
-    long_about = "High-performance CLI for BidRL resellers. Fetches auctions and listings concurrently \
+    about = "Fast Rust CLI for reading, searching, and analyzing online auction listings",
+    long_about = "High-performance CLI for auction resellers. Each marketplace is an adapter chosen with \
+                  --site (run `auction sites` to list them). Fetches auctions and listings concurrently \
                   with local binary caching, automatic retail/MSRP extraction, landed all-in cost \
                   calculations (bid + buyer's premium + tax), and streaming JSONL/CSV/table output."
 )]
 pub struct Cli {
+    #[arg(
+        short = 's',
+        long,
+        global = true,
+        value_enum,
+        env = "AUCTION_SITE",
+        help = "Auction site to read"
+    )]
+    pub site: Option<SiteArg>,
+
     #[arg(
         short = 'o',
         long,
@@ -26,18 +37,17 @@ pub struct Cli {
         short = 'j',
         long,
         global = true,
-        default_value_t = 24,
-        env = "BIDRL_CONCURRENCY",
-        help = "Max concurrent HTTP requests when scanning multiple auctions"
+        env = "AUCTION_CONCURRENCY",
+        help = "Max auctions fetched at once (default: 24 for bidrl, 8 for other sites)"
     )]
-    pub concurrency: usize,
+    pub concurrency: Option<usize>,
 
     #[arg(
         long,
         global = true,
         default_value = "60s",
         value_parser = parse_duration,
-        env = "BIDRL_CACHE_TTL",
+        env = "AUCTION_CACHE_TTL",
         help = "Local disk cache TTL (e.g. 60s, 5m, 0s to disable reads)"
     )]
     pub cache_ttl: Duration,
@@ -45,7 +55,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Bypass cache reads and refresh cached snapshots from BidRL"
+        help = "Bypass cache reads and refresh cached snapshots from the site"
     )]
     pub refresh: bool,
 
@@ -59,23 +69,23 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        env = "BIDRL_TAX_RATE",
-        help = "Override BidRL's API sales tax % for landed all-in calculations (e.g. 8.25; use 0 for tax-exempt buyers; omit to use the API's real tax rate for item details and 0% for listing scans)"
+        env = "AUCTION_TAX_RATE",
+        help = "Override the sales tax % used for landed all-in calculations (e.g. 8.25; use 0 for tax-exempt buyers; omit to use the rate the site states, or 0% where it states none)"
     )]
     pub tax_rate: Option<f64>,
 
     #[arg(
         long,
         global = true,
-        env = "BIDRL_BASE_URL",
-        help = "Override BidRL API base URL (e.g. http://127.0.0.1:8080 for testing)"
+        env = "AUCTION_BASE_URL",
+        help = "Override the site's base URL (e.g. http://127.0.0.1:8080 for testing)"
     )]
     pub base_url: Option<String>,
 
     #[arg(
         long,
         global = true,
-        env = "BIDRL_CACHE_DIR",
+        env = "AUCTION_CACHE_DIR",
         help = "Override local disk cache directory"
     )]
     pub cache_dir: Option<std::path::PathBuf>,
@@ -117,9 +127,33 @@ pub enum OutputFormat {
     Csv,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SiteArg {
+    AuctionNation,
+    MacBid,
+    LocalAuctions,
+    ValleyBids,
+    Bidrl,
+}
+
+impl From<SiteArg> for Site {
+    fn from(v: SiteArg) -> Self {
+        match v {
+            SiteArg::AuctionNation => Site::AuctionNation,
+            SiteArg::MacBid => Site::MacBid,
+            SiteArg::LocalAuctions => Site::LocalAuctions,
+            SiteArg::ValleyBids => Site::ValleyBids,
+            SiteArg::Bidrl => Site::Bidrl,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    #[command(alias = "a", about = "List and filter BidRL auctions")]
+    #[command(about = "List supported auction sites")]
+    Sites,
+
+    #[command(alias = "a", about = "List and filter auctions")]
     Auctions(AuctionsArgs),
 
     #[command(
@@ -154,11 +188,11 @@ pub enum Command {
 
     #[command(
         alias = "affiliates",
-        about = "List BidRL affiliate warehouse locations with live auction counts"
+        about = "List sellers / warehouse locations with live auction counts"
     )]
     Locations(LocationsArgs),
 
-    #[command(alias = "cats", about = "List BidRL item categories")]
+    #[command(alias = "cats", about = "List item categories")]
     Categories,
 
     #[command(about = "Inspect or clear the local binary disk cache")]
@@ -233,6 +267,7 @@ impl From<ListingSortArg> for ListingSort {
 pub enum ConditionArg {
     Sealed,
     New,
+    LikeNew,
     OpenBox,
     PowersOn,
     Used,
@@ -246,6 +281,7 @@ impl From<ConditionArg> for Condition {
         match v {
             ConditionArg::Sealed => Condition::Sealed,
             ConditionArg::New => Condition::New,
+            ConditionArg::LikeNew => Condition::LikeNew,
             ConditionArg::OpenBox => Condition::OpenBox,
             ConditionArg::PowersOn => Condition::PowersOn,
             ConditionArg::Used => Condition::Used,
@@ -450,7 +486,7 @@ pub struct ListingsArgs {
         short = 'a',
         long = "auction",
         value_delimiter = ',',
-        help = "Specific auction ID(s) or BidRL auction URL(s) (repeatable or comma-separated)"
+        help = "Specific auction ID(s) or auction URL(s) (repeatable or comma-separated)"
     )]
     pub auctions: Vec<String>,
 
@@ -579,9 +615,7 @@ pub struct DealsArgs {
 
 #[derive(Debug, Args)]
 pub struct ItemArgs {
-    #[arg(
-        help = "Item ID or full BidRL item URL (e.g. 26173996 or https://www.bidrl.com/auction/193519/item/...-26173996/)"
-    )]
+    #[arg(help = "Item ID or full item URL on the chosen site")]
     pub item: String,
 
     #[arg(
@@ -675,67 +709,5 @@ pub fn status_arg_to_filter(arg: Option<StatusArg>, past: bool) -> Option<Auctio
                 Some(AuctionStatus::Open)
             }
         }
-    }
-}
-
-pub fn parse_auction_id(input: &str) -> anyhow::Result<u64> {
-    let trimmed = input.trim();
-    if let Ok(id) = trimmed.parse::<u64>() {
-        return Ok(id);
-    }
-    if let Some(after) = trimmed.split("/auction/").nth(1) {
-        let seg = after.split('/').next().unwrap_or("");
-        if let Ok(id) = seg.parse::<u64>() {
-            return Ok(id);
-        }
-        if let Some(tail) = seg.rsplit('-').next()
-            && let Ok(id) = tail.parse::<u64>()
-        {
-            return Ok(id);
-        }
-    }
-    anyhow::bail!("could not parse auction ID from '{input}'")
-}
-
-pub fn parse_item_ref(input: &str) -> anyhow::Result<(u64, Option<u64>)> {
-    let trimmed = input.trim();
-    if let Ok(id) = trimmed.parse::<u64>() {
-        return Ok((id, None));
-    }
-
-    let auction_id = parse_auction_id(trimmed).ok();
-    if let Some(after) = trimmed.split("/item/").nth(1) {
-        let seg = after.split('/').next().unwrap_or("");
-        if let Ok(id) = seg.parse::<u64>() {
-            return Ok((id, auction_id));
-        }
-        if let Some(tail) = seg.rsplit('-').next()
-            && let Ok(id) = tail.parse::<u64>()
-        {
-            return Ok((id, auction_id));
-        }
-    }
-
-    anyhow::bail!("could not parse item ID from '{input}'")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_auction_and_item_urls() {
-        assert_eq!(parse_auction_id("193519").unwrap(), 193519);
-        assert_eq!(
-            parse_auction_id("https://www.bidrl.com/auction/mystery-box-193478/bidgallery/")
-                .unwrap(),
-            193478
-        );
-        assert_eq!(
-            parse_item_ref("https://www.bidrl.com/auction/193478/item/mystery-box-26169648/")
-                .unwrap(),
-            (26169648, Some(193478))
-        );
-        assert_eq!(parse_item_ref("26169648").unwrap(), (26169648, None));
     }
 }

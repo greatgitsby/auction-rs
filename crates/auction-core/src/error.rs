@@ -1,9 +1,9 @@
 use thiserror::Error;
 
-pub type Result<T> = std::result::Result<T, BidrlError>;
+pub type Result<T> = std::result::Result<T, AuctionError>;
 
 #[derive(Debug, Error)]
-pub enum BidrlError {
+pub enum AuctionError {
     #[error("HTTP request failed for {url}: {source}")]
     Http {
         url: String,
@@ -33,6 +33,15 @@ pub enum BidrlError {
         pattern: String,
         #[source]
         source: regex::Error,
+    },
+
+    #[error("{0}")]
+    InvalidReference(String),
+
+    #[error("{site}: {reason}")]
+    Unsupported {
+        site: &'static str,
+        reason: &'static str,
     },
 
     #[error("Cache error: {0}")]

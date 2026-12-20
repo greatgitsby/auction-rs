@@ -1,8 +1,8 @@
 use crate::cache::{CachePolicy, DiskCache};
-use crate::client::AuctionSource;
 use crate::enrich::EnrichmentPipeline;
 use crate::error::Result;
 use crate::model::{Affiliate, Auction, Category, Listing, ListingDetail, ShowClosed};
+use crate::source::AuctionSource;
 use futures::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -383,9 +383,9 @@ fn stamp_target(items: &mut [Listing], target: &AuctionTarget) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::RemoteSearchResult;
-    use crate::error::BidrlError;
+    use crate::error::AuctionError;
     use crate::model::{AuctionStatus, Condition};
+    use crate::source::RemoteSearchResult;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockSource {
@@ -424,7 +424,7 @@ mod tests {
         ) -> Result<Vec<Listing>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_auction_id == Some(auction_id) {
-                return Err(BidrlError::HttpStatus {
+                return Err(AuctionError::HttpStatus {
                     url: "mock".into(),
                     status: 500,
                     body: "boom".into(),
@@ -445,6 +445,7 @@ mod tests {
                 buy_now: None,
                 bid_count: 5,
                 buyer_premium_pct: 15.0,
+                tax_rate_pct: 0.0,
                 convenience_fee: 0.0,
                 has_reserve: false,
                 reserve_met: false,
@@ -499,14 +500,14 @@ mod tests {
 
     #[tokio::test]
     async fn engine_fetches_parallel_caches_enriches_and_tolerates_partial_failures() {
-        let tmp = std::env::temp_dir().join(format!("bidrl_engine_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("auction_engine_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let cache = Arc::new(DiskCache::open(tmp.clone()).unwrap());
         let source = Arc::new(MockSource {
             calls: AtomicUsize::new(0),
             fail_auction_id: Some(200),
         });
-        let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(0.0));
+        let pipeline = Arc::new(EnrichmentPipeline::with_reseller_defaults(None));
         let engine = FetchEngine::new(Arc::clone(&source), Some(cache), pipeline);
 
         let targets = vec![
@@ -563,7 +564,7 @@ mod tests {
         let taxed_engine = FetchEngine::new(
             Arc::clone(&source),
             Some(Arc::new(DiskCache::open(tmp.clone()).unwrap())),
-            Arc::new(EnrichmentPipeline::with_reseller_defaults(10.0)),
+            Arc::new(EnrichmentPipeline::with_reseller_defaults(Some(10.0))),
         );
         let report3 = taxed_engine
             .fetch_listings(

@@ -21,11 +21,11 @@ impl EnrichmentPipeline {
         Self { stages: Vec::new() }
     }
 
-    pub fn with_reseller_defaults(tax_rate_pct: f64) -> Self {
+    pub fn with_reseller_defaults(tax_rate_override: Option<f64>) -> Self {
         Self::new()
             .push(RetailPriceEnricher)
             .push(ConditionEnricher)
-            .push(CostMetricsEnricher::new(tax_rate_pct))
+            .push(CostMetricsEnricher::new(tax_rate_override))
     }
 
     pub fn push<E: Enricher + 'static>(mut self, enricher: E) -> Self {
@@ -66,9 +66,13 @@ impl EnrichmentPipeline {
     }
 
     pub fn enrich_detail(&self, detail: &mut ListingDetail, override_tax_pct: Option<f64>) {
-        detail.retail_price = extract_retail_price(&detail.title)
+        detail.retail_price = detail
+            .retail_price
+            .or_else(|| extract_retail_price(&detail.title))
             .or_else(|| extract_retail_price(&detail.description));
-        detail.condition = infer_condition(&detail.title, &detail.description);
+        if detail.condition == Condition::Unknown {
+            detail.condition = infer_condition(&detail.title, &detail.description);
+        }
 
         let tax_pct = match override_tax_pct {
             Some(rate) => {
@@ -115,7 +119,7 @@ impl EnrichmentPipeline {
 
 impl Default for EnrichmentPipeline {
     fn default() -> Self {
-        Self::with_reseller_defaults(0.0)
+        Self::with_reseller_defaults(None)
     }
 }
 
@@ -152,13 +156,13 @@ impl Enricher for ConditionEnricher {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CostMetricsEnricher {
-    pub tax_rate_pct: f64,
+    pub tax_rate_override: Option<f64>,
 }
 
 impl CostMetricsEnricher {
-    pub fn new(tax_rate_pct: f64) -> Self {
+    pub fn new(tax_rate_override: Option<f64>) -> Self {
         Self {
-            tax_rate_pct: tax_rate_pct.max(0.0),
+            tax_rate_override: tax_rate_override.map(|rate| rate.max(0.0)),
         }
     }
 }
@@ -173,6 +177,7 @@ impl Enricher for CostMetricsEnricher {
     }
 
     fn enrich(&self, listing: &mut Listing) {
+        let tax_rate_pct = self.tax_rate_override.unwrap_or(listing.tax_rate_pct);
         let eff_bid = listing.effective_bid();
         let next_bid = if listing.minimum_bid > 0.0 {
             listing.minimum_bid
@@ -183,13 +188,13 @@ impl Enricher for CostMetricsEnricher {
         listing.all_in_cost = compute_all_in(
             eff_bid,
             listing.buyer_premium_pct,
-            self.tax_rate_pct,
+            tax_rate_pct,
             listing.convenience_fee,
         );
         listing.next_bid_all_in = compute_all_in(
             next_bid,
             listing.buyer_premium_pct,
-            self.tax_rate_pct,
+            tax_rate_pct,
             listing.convenience_fee,
         );
 
